@@ -18,7 +18,7 @@ Choir works out who says each line of a reply, gives every speaker their own voi
 
 - **A voice per character.** Cast the narrator, your persona and any number of characters, by hand or automatically. Use one TTS connection for everyone or a different one per character.
 - **Three ways to find the speaker.** *Heuristic* runs on your device with no LLM call. *Jev* uses a Lumiverse Decision connection. *Standard LLM* casts a whole reply in one request. **Plan inside the reply** lets the model writing the reply do the casting itself.
-- **Acting.** Each line gets a short delivery direction; the **Acting** control (Playback → Reading) turns every character's acting down or up.
+- **Acting.** Each line gets a short delivery direction; the **Acting** control (Playback → Playback) turns every character's acting down or up.
 - **Sound.** Sound effects and looping ambience from Freesound, and royalty-free background music from incompetech.
 - **A floating mixer.** Play, pause, skip, seek, per-character volume and speed, and quick switches for automatic planning and playback.
 - **Read-along.** Highlights the passage or word being spoken and can scroll the chat to follow it.
@@ -55,7 +55,7 @@ New to Fish Audio or Freesound? See the [step-by-step setup guides](docs/setup-g
 | You want to… | Look in |
 |---|---|
 | Change a character's voice, accent or base style | **Cast** → Edit |
-| Turn acting down or up, highlight spoken text | **Playback → Reading** |
+| Turn acting down or up, highlight spoken text | **Playback → Playback / Reading** |
 | Switch sound effects, ambience or music on | **Playback → Soundscape** |
 | Choose the planner, or plan inside the reply | **Settings → Planner** |
 | Skip tags, panels or text markers | **Settings → Text filters** |

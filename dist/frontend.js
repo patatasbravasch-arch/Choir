@@ -3638,7 +3638,7 @@ export async function setup(ctx) {
     .ensemble-tts label{display:grid;gap:4px;font-size:0.85em;font-weight:500}
     .ensemble-tts input,.ensemble-tts select,.ensemble-tts textarea{width:100%;box-sizing:border-box;background:rgba(128,128,128,0.06);color:inherit;border:1px solid rgba(128,128,128,0.3);border-radius:6px;padding:7px 10px;font:inherit;font-size:0.95em;transition:border-color 0.15s ease}
     .ensemble-tts input:focus,.ensemble-tts select:focus,.ensemble-tts textarea:focus{outline:none;border-color:rgba(128,128,128,0.6)}
-    .et-default-overlay{position:fixed;inset:0;z-index:99999;background:#0009;display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box}
+    .et-default-overlay{position:fixed;inset:0;z-index:99999;background:#0009;display:flex;align-items:center;justify-content:center;padding:16px!important;padding-top:max(16px,var(--app-interactive-safe-top,env(safe-area-inset-top,0px)))!important;box-sizing:border-box}
     .ensemble-tts.et-default-dialog{width:100%;max-width:580px;max-height:85vh;margin:0;background:var(--lumiverse-bg-surface,#1e1e24);color:var(--lumiverse-text,#e0e0e0);border:1px solid #8886;border-radius:12px;box-sizing:border-box;display:flex;flex-direction:column;box-shadow:0 16px 48px #0008}
     .et-default-dialog .et-default-body{overflow:auto;min-height:0;padding:8px 2px}
     .et-default-dialog .et-default-tabs,.et-default-dialog .et-default-actions{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
@@ -5681,25 +5681,29 @@ export async function setup(ctx) {
     }finally{clearTimeout(timeout);signal?.removeEventListener('abort',cancel);if(inspected && !disposed)renderTtsInspector();}
   }
   function option(select,value,label) {const node=document.createElement('option');node.value=value;node.textContent=label;select.append(node);}
-  let previewAudio = null;
+  let previewAudio = null, voiceLibraryTitleId = 0;
   function openVoiceLibraryModal({ onSelect, defaultQuery = '', targetSpeaker = '' }) {
     if (previewAudio) { try { previewAudio.pause(); } catch {} previewAudio = null; }
-    const ownerChat = chatId, ownerVersion = loadVersion;
+    const ownerChat = chatId, ownerVersion = loadVersion, previousFocus = document.activeElement;
     const overlay = document.createElement('div');
     overlay.className = 'et-modal-overlay';
     overlay.dataset.et = 'voiceLibraryModal';
-    overlay.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,0.7);display:flex;align-items:center;justify-content:center;backdrop-filter:blur(6px);padding:16px;box-sizing:border-box';
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,0.7);display:flex;align-items:center;justify-content:center;backdrop-filter:blur(6px);padding:16px!important;padding-top:max(16px,var(--app-interactive-safe-top,env(safe-area-inset-top,0px)))!important;box-sizing:border-box';
 
     const dialog = document.createElement('div');
     dialog.className = 'et-modal-dialog';
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
     dialog.style.cssText = 'background:var(--lumiverse-bg-surface,#1e1e24);color:var(--lumiverse-text,#e0e0e0);border-radius:12px;width:100%;max-width:680px;max-height:85vh;display:flex;flex-direction:column;box-shadow:0 16px 48px rgba(0,0,0,0.6);border:1px solid rgba(255,255,255,0.12);overflow:hidden;font-family:inherit';
 
     const header = document.createElement('div');
     header.style.cssText = 'display:flex;justify-content:space-between;align-items:center;padding:14px 20px;border-bottom:1px solid rgba(255,255,255,0.08)';
     const titleWrap = document.createElement('div');
     const title = document.createElement('h3');
+    title.id = `choir-voice-library-title-${++voiceLibraryTitleId}`;
     title.style.cssText = 'margin:0;font-size:1.15em;display:flex;align-items:center;gap:8px';
     title.textContent = 'Fish Audio Voice Library';
+    dialog.setAttribute('aria-labelledby', title.id);
     const subtitle = document.createElement('div');
     subtitle.style.cssText = 'font-size:0.8em;opacity:0.7;margin-top:2px';
     subtitle.textContent = targetSpeaker ? `Select a community voice for ${targetSpeaker}` : 'Search and preview 2M+ community models';
@@ -5746,17 +5750,34 @@ export async function setup(ctx) {
     dialog.append(header, searchSection, resultsContainer);
     overlay.append(dialog);
 
-    let activePlayBtn = null;
+    let activePlayBtn = null, closed = false;
     const closeModal = () => {
+      if (closed) return;
+      closed = true;
       if (previewAudio) { try { previewAudio.pause(); } catch {} previewAudio = null; }
       overlay.remove();
       document.removeEventListener('keydown', handleKeyDown);
       openVoicePickers.delete(closeModal);
+      if (previousFocus?.isConnected) try { previousFocus.focus(); } catch {}
     };
     openVoicePickers.add(closeModal);
 
     const handleKeyDown = (e) => {
-      if (e.key === 'Escape') closeModal();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeModal();
+      } else if (e.key === 'Tab') {
+        const focusable = [...dialog.querySelectorAll('button,input,select,textarea,[tabindex]')].filter(node => !node.disabled && node.tabIndex >= 0 && !node.closest('[hidden]'));
+        if (!focusable.length) return;
+        const first = focusable[0], last = focusable.at(-1);
+        if (e.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     };
     document.addEventListener('keydown', handleKeyDown);
     overlay.addEventListener('click', (e) => {

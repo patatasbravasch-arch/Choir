@@ -6,7 +6,7 @@ directly to its tab; Escape also returns from a settings page.
 | Tab | Everyday controls | Direct editors |
 | --- | --- | --- |
 | Cast | In this reply / All saved, add/edit/remove characters | One character editor with voice, accent, delivery, aliases, pronunciation and speed; Automatic voices |
-| Playback | Auto-plan/play, speed, gap, loudness, highlighting, follow narration, soundscape and Freesound key | Customize mixer, Volume limits, Speech plan, Attribution JSON |
+| Playback | Auto-plan/play, speed, gap, acting, loudness, highlighting, follow narration, soundscape, Freesound key and Call inspector | Customize mixer, Volume limits, Speech plan, Attribution JSON, Call inspector |
 | Saved | Replay/download/delete recordings, Download all, audio retention | Complete mixes stay individual WAVs inside the ZIP |
 | Settings | A short directory | Connections, Planner, Text filters, Performance, Interface, Cast tools |
 
