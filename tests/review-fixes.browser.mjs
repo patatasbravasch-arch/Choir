@@ -310,3 +310,38 @@ test('the change event after an input that already saved the same value reads an
     assert.deepEqual(operations,[]);assert.equal(h.store.get('chat:chat-a').chunk,700);
   }finally{await h.close();}
 });
+
+test('voice library modal exposes dialog semantics, traps Tab focus, clears --app-interactive-safe-top, and restores opener focus on close',async()=>{
+  const h=await harness();
+  try{
+    await fish(h);
+    const row=[...h.root.querySelectorAll('.et-cast-row')].find(row=>row.querySelector('strong')?.textContent==='Mira');
+    row.querySelector('[data-choir-edit]').click();button(row,'Find a voice').click();
+    const opener=row.querySelector('[title="Search Fish Audio community models"]');
+    opener.focus();opener.click();
+    await until(()=>h.dom.window.document.querySelector('.et-voice-card'));
+    const modal=h.dom.window.document.querySelector('[data-et="voiceLibraryModal"]');
+    assert.equal(modal.style.paddingTop,'max(16px,var(--app-interactive-safe-top,env(safe-area-inset-top,0px)))');
+    assert.equal(modal.style.getPropertyPriority('padding-top'),'important');
+    const dialog=modal.querySelector('.et-modal-dialog');
+    assert.equal(dialog.getAttribute('role'),'dialog');
+    assert.equal(dialog.getAttribute('aria-modal'),'true');
+    const titleId=dialog.getAttribute('aria-labelledby');
+    assert.ok(titleId);assert.equal(dialog.querySelector(`#${titleId}`)?.textContent,'Fish Audio Voice Library');
+    const focusable=[...dialog.querySelectorAll('button,input,select,textarea,[tabindex]')].filter(node=>!node.disabled && node.tabIndex>=0 && !node.closest('[hidden]'));
+    assert.ok(focusable.length>=4);
+    focusable.at(-1).focus();
+    h.dom.window.document.dispatchEvent(new h.dom.window.KeyboardEvent('keydown',{key:'Tab',bubbles:true}));
+    assert.equal(h.dom.window.document.activeElement,focusable[0]);
+    h.dom.window.document.dispatchEvent(new h.dom.window.KeyboardEvent('keydown',{key:'Tab',shiftKey:true,bubbles:true}));
+    assert.equal(h.dom.window.document.activeElement,focusable.at(-1));
+    h.dom.window.document.dispatchEvent(new h.dom.window.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+    assert.equal(modal.isConnected,false);
+    assert.equal(h.dom.window.document.activeElement,opener);
+    h.$('captureDefaults').click();
+    const defaultOverlay=h.dom.window.document.querySelector('.et-default-overlay');
+    assert.ok(defaultOverlay);
+    const frontendSource=readFileSync(new URL('../src/frontend.js',import.meta.url),'utf8');
+    assert.match(frontendSource,/\.et-default-overlay\{[^}]*padding-top:max\(16px,var\(--app-interactive-safe-top,env\(safe-area-inset-top,0px\)\)\)!important/);
+  }finally{await h.close();}
+});
