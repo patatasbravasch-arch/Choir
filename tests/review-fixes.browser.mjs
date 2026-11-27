@@ -350,6 +350,8 @@ test('voice library controls name the voice or character they act on',async()=>{
   const h=await harness();
   try{
     await fish(h);
+    // Two community voices with the same name, as Fish Audio search really returns.
+    h.state.voiceSearchResults=[{id:'v1',name:'westcol',author:'Lolotase',description:'A young male voice.'},{id:'v2',name:'westcol',author:'Mario',description:'An adult male voice.'},{id:'v3',name:'Solo',description:'No author given.'}];
     const doc=h.dom.window.document,row=[...h.root.querySelectorAll('.et-cast-row')].find(row=>row.querySelector('strong')?.textContent==='Mira');
     row.querySelector('[data-choir-edit]').click();button(row,'Find a voice').click();
     const opener=row.querySelector('[title="Search Fish Audio community models"]');
@@ -366,7 +368,7 @@ test('voice library controls name the voice or character they act on',async()=>{
     for(const card of cards){
       const labels=[...card.querySelectorAll('button')].map(node=>node.getAttribute('aria-label'));
       const voice=labels.find(label=>label?.startsWith('Listen to '))?.slice('Listen to '.length);
-      assert.ok(voice && card.textContent.includes(voice),labels.join(' | '));assert.ok(labels.includes(`Use Voice: ${voice}`),labels.join(' | '));
+      assert.ok(voice && card.textContent.includes(voice.split(' by ')[0]),labels.join(' | '));assert.ok(labels.includes(`Use Voice: ${voice}`),labels.join(' | '));
     }
     const names=[...dialog.querySelectorAll('button[aria-label]')].map(node=>node.getAttribute('aria-label'));
     assert.equal(new Set(names).size,names.length,'no two dialog buttons share a name');

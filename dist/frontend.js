@@ -5865,7 +5865,8 @@ export async function setup(ctx) {
           const listenBtn = document.createElement('button');
           listenBtn.type = 'button'; listenBtn.className = 'et-btn-subtle';
           listenBtn.style.cssText = 'font-size:0.85em;padding:4px 10px;white-space:nowrap';
-          listenBtn.innerHTML = `${ICON_PLAY} Listen`;listenBtn.setAttribute('aria-label', `Listen to ${item.name}`);
+          const voiceLabel = item.author ? `${item.name} by ${item.author}` : item.name;
+          listenBtn.innerHTML = `${ICON_PLAY} Listen`;listenBtn.setAttribute('aria-label', `Listen to ${voiceLabel}`);
           listenBtn.onclick = () => {
             if (previewAudio) {
               try { previewAudio.pause(); } catch {}
@@ -5877,8 +5878,8 @@ export async function setup(ctx) {
             if (item.sampleAudio) {
               const audio = new Audio(item.sampleAudio);
               previewAudio = audio; activePlayBtn = listenBtn;
-              const showListen = () => { listenBtn.innerHTML = `${ICON_PLAY} Listen`; listenBtn.setAttribute('aria-label', `Listen to ${item.name}`); };
-              listenBtn.innerHTML = `${ICON_PAUSE} Pause`; listenBtn.setAttribute('aria-label', `Pause ${item.name}`);
+              const showListen = () => { listenBtn.innerHTML = `${ICON_PLAY} Listen`; listenBtn.setAttribute('aria-label', `Listen to ${voiceLabel}`); };
+              listenBtn.innerHTML = `${ICON_PAUSE} Pause`; listenBtn.setAttribute('aria-label', `Pause ${voiceLabel}`);
               audio.play().catch(showListen);
               audio.onended = () => { showListen(); activePlayBtn = null; previewAudio = null; };
               audio.onerror = () => { showListen(); activePlayBtn = null; previewAudio = null; };
@@ -5890,7 +5891,7 @@ export async function setup(ctx) {
           const selectBtn = document.createElement('button');
           selectBtn.type = 'button'; selectBtn.className = 'et-btn-primary';
           selectBtn.style.cssText = 'font-size:0.85em;padding:5px 12px;white-space:nowrap';
-          selectBtn.textContent = 'Use Voice'; selectBtn.setAttribute('aria-label', `Use Voice: ${item.name}`);
+          selectBtn.textContent = 'Use Voice'; selectBtn.setAttribute('aria-label', `Use Voice: ${voiceLabel}`);
           selectBtn.onclick = () => {
             closeModal();
             if (disposed || chatId !== ownerChat || loadVersion !== ownerVersion) { status('The chat changed; open the voice library again in this chat.'); return; }
