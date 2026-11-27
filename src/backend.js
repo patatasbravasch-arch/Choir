@@ -1138,13 +1138,15 @@ spindle.onFrontendMessage((message, userId, frontendSessionId) => {
       // Sounds written with the reply need no call; with music on, the planner is asked for music only.
       const written=input.injectedCues?parseSoundCues(JSON.stringify({cues:input.injectedCues.cues || [],ambience:input.injectedCues.ambience || [],music:[]}),segments):null;
       if(written && input.music!==true){send({result:written});return;}
+      // Effects and ambience are asked for only when the reply did not write them and the page can play them.
+      const sounds=!written && input.sounds!==false;
+      if(!sounds && input.music!==true){send({result:{cues:[],ambience:[],music:[]}});return;}
       progress({stage:'Resolving saved LLM connection'});
       const connection=input.connectionId?await spindle.connections.get(input.connectionId,userId):(await spindle.connections.list(userId)).find(profile=>profile.is_default);
       if(controller.signal.aborted)return;
       if(!connection?.model)throw new Error('Select a Planner LLM connection with a text-generation model to choose sound effects.');
       const currentMusic=input.currentMusic && typeof input.currentMusic==='object'?{title:String(input.currentMusic.title || ''),feels:Array.isArray(input.currentMusic.feels)?input.currentMusic.feels.map(String):[]}:null;
-      const messages=soundCuePrompt(segments,{music:input.music===true,currentMusic});let failure,finishReason;
-      if(written)messages.push({role:'user',content:'Sound effects and ambience are already chosen. Choose only music: return {"cues":[],"ambience":[],"music":[...]}.'});
+      const messages=soundCuePrompt(segments,{music:input.music===true,currentMusic,sounds});let failure,finishReason;
       for(let attempt=0;attempt<2;attempt++){
         if(controller.signal.aborted)return;
         progress({stage:`Waiting for sound effect choices (attempt ${attempt+1}/2)`,provider:connection.provider,model:connection.model});

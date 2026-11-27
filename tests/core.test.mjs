@@ -844,9 +844,10 @@ test('rankMusic scores feels, genre, keywords and full-length tracks',()=>{
     piece('Night','Dark','25')
   ];
   const want={feels:['Dark','Mysterious'],genres:['Soundtrack'],keywords:['harp','forest']};
-  // Sting 3+3+2, Woods 3+2+2+0.5, Shadows 3+3+0.5, Night 3+0.5, Jolly 0.5; tracks without a file are skipped.
-  assert.deepEqual(rankMusic(pieces,want).map(track=>track.title),['Sting','Woods','Shadows','Night','Jolly']);
-  assert.deepEqual(rankMusic(pieces,want,2).map(track=>track.title),['Sting','Woods']);
+  // Woods 3+2+2+0.5, Shadows 3+3+0.5, Night 3+0.5, Jolly 0.5; the 8-second Sting (3+3+2) would loop at once, so it
+  // comes after every full-length piece. Tracks without a file are skipped.
+  assert.deepEqual(rankMusic(pieces,want).map(track=>track.title),['Woods','Shadows','Night','Jolly','Sting']);
+  assert.deepEqual(rankMusic(pieces,want,2).map(track=>track.title),['Woods','Shadows']);
   assert.equal(rankMusic(pieces,{}).at(-1).title,'Sting');
 });
 
@@ -1327,4 +1328,85 @@ test('a Name line that goes on with hero names and ages gives the name, and hero
   // A title or an initial does not end the name.
   const doctor={name:'Hale',description:'<hale>\n- Name: Dr. Mara J. Hale. Age: 40.\n</hale>'};
   assert.deepEqual(characterCardRoles(doctor).map(role=>[role.name,[...role.aliases]]),[['Dr. Mara J. Hale',['Mara']]]);
+});
+
+test('music keywords match whole words and the catalog\'s own feel tags',()=>{
+  const piece=(title,feel,genre,length,extra={})=>({title,filename:`${title}.mp3`,feel,genre,length,instruments:'',description:'',...extra});
+  const pieces=[
+    piece('Didgeridoo bop','Relaxed','25','00:01:32',{instruments:'Didgeridoo, Flute'}),
+    piece('Lute song','Relaxed','25','00:02:24',{instruments:'Lute'}),
+    piece('Tavern brawl','Bouncy','22','00:03:00',{description:'A fight in a tavern.'}),
+    piece('Old tavern','Ren Faire, Medieval','22','00:05:07',{instruments:'Lute, Recorder',description:'Tavern music like from the olden days.'})
+  ];
+  // "lute" is not "flute".
+  assert.deepEqual(rankMusic(pieces,{feels:['Relaxed'],genres:['World'],keywords:['lute']}).slice(0,2).map(track=>track.title),['Lute song','Didgeridoo bop']);
+  // "Medieval" is one of the catalog's own feel tags, outside the list the planner chooses feels from.
+  assert.equal(rankMusic(pieces,{keywords:['tavern','medieval']})[0].title,'Old tavern');
+  // Plurals match either way; "war" is not "awkward".
+  assert.equal(rankMusic([piece('Awkward','Dark','22','00:02:00'),piece('Strings','Dark','22','00:02:00',{instruments:'Violin, String'})],{keywords:['war','strings']})[0].title,'Strings');
+});
+
+test('stings, pieces under a minute and sung tracks come after every suitable music bed unless asked for',()=>{
+  const piece=(title,feel,genre,length,extra={})=>({title,filename:`${title}.mp3`,feel,genre,length,instruments:'',description:'',...extra});
+  const pieces=[
+    piece('Sting','Dark, Mysterious','23','00:00:18'),
+    piece('Short','Dark, Mysterious','22','00:00:40'),
+    piece('Sung','Dark, Mysterious','22','00:03:00',{instruments:'Piano, Voice'}),
+    piece('Bed','Dark','22','00:03:00',{instruments:'Piano'})
+  ];
+  const dark={feels:['Dark','Mysterious'],genres:['Soundtrack']};
+  // Bed 5.5 is the only piece that loops quietly under speech; the rest follow by score (Sung 8.5, Short 8, Sting 6).
+  assert.deepEqual(rankMusic(pieces,dark).map(track=>track.title),['Bed','Sung','Short','Sting']);
+  assert.equal(rankMusic(pieces,{...dark,keywords:['choir']})[0].title,'Sung');
+  assert.equal(rankMusic(pieces,{feels:['Dark','Mysterious'],genres:['Stings']})[0].title,'Sting');
+});
+
+test('a new character\'s voice description finds catalogue voices by whole words and related words',async()=>{
+  const {castReply,GEMINI_VOICES}=await import('../src/core.js');
+  const voiceFor=async(voices,gender,wish)=>(await castReply('"Halt!" the stranger said.',{voices,fixed:[{speaker:'Narrator',voice:'n',style:''}],npcs:[],useStyle:false},'',async()=>`D0|Stranger|\nNPC|Stranger|${gender}|${wish}`)).segments.find(segment=>segment.speaker==='Stranger').voice;
+  // Gemini describes these voices as Gravelly and Firm; the planner's words are not written there.
+  assert.equal(await voiceFor(GEMINI_VOICES,'male','old; gruff, deep'),'Algenib');
+  assert.equal(await voiceFor(GEMINI_VOICES,'female','middle-aged; stern, cold'),'Kore');
+  // "old" is not "bold" and "low" is not "yellow".
+  assert.equal(await voiceFor([{id:'n'},{id:'bold',gender:'male',description:'Bold, yellow'},{id:'aged',gender:'male',description:'Elderly, low'}],'male','old; low'),'aged');
+});
+
+test('the sound prompt asks for music alone when effects cannot be used, and ends with the parts that change per text',async()=>{
+  const {soundCuePrompt}=await import('../src/core.js');
+  const short=[{speaker:'Narrator',text:'Night fell.'}],long=[{speaker:'Narrator',text:'The door slammed. '.repeat(200)}];
+  const music=soundCuePrompt(short,{music:true,sounds:false})[0].content,full=soundCuePrompt(short,{music:true})[0].content;
+  assert.match(music,/background music/);assert.match(music,/music entries follow/);assert.match(music,/"cues":\[\],"ambience":\[\],"music":\[\{/);
+  assert.doesNotMatch(music,/Foley|Freesound|ambience entries|cues for this text/);
+  assert.ok(music.length<full.length*0.6,`${music.length} of ${full.length} characters`);
+  assert.deepEqual(parseSoundCues('{"cues":[],"ambience":[],"music":[{"segment":0,"trigger":"Night fell","feels":["Dark"]}]}',short).music.map(entry=>entry.trigger),['Night fell']);
+  // Two texts share every instruction before the last line, which holds the cue limit and the music already playing.
+  const other=soundCuePrompt(long,{music:true,currentMusic:{title:'Crypto',feels:['Dark']}})[0].content;
+  let shared=0;while(full[shared]===other[shared])shared++;
+  assert.ok(shared>full.lastIndexOf('\n'),full.slice(shared-40,shared+40));
+  assert.match(full.split('\n').at(-1),/^Return at most 2 cues for this text\.$/);
+  assert.match(other.split('\n').at(-1),/^Return at most 9 cues for this text\. Music "Crypto" \(Dark\) is already playing/);
+});
+
+test('sounds chosen on the reply\'s own pieces move onto the plan\'s segments by their words',async()=>{
+  const {soundSourceSegments,moveSoundCues,resolvePlanReferences}=await import('../src/core.js');
+  const transcript='Rain drummed on the roof. The page snapped under her thumb.\n\n"Wait," the guard said. "You dropped this." "And this."';
+  const source=soundSourceSegments(transcript);
+  // Narration runs are joined as the plan joins them; each quote stays alone.
+  assert.deepEqual(source.map(segment=>segment.text),['Rain drummed on the roof. The page snapped under her thumb.','"Wait,"','the guard said.','"You dropped this."','"And this."']);
+  assert.deepEqual(source.map(segment=>segment.speaker),['Narrator','Character','Narrator','Character','Character']);
+  const chosen=parseSoundCues(JSON.stringify({cues:[{segment:0,trigger:'The page snapped',query:'page turn'}],ambience:[{segment:0,trigger:'Rain drummed',query:'rain'}],music:[{segment:4,trigger:'And this',feels:['Dark']},{segment:2,feels:['Calming']}]}),source);
+  const config={voices:[{id:'n'},{id:'g'}],fixed:[{speaker:'Narrator',voice:'n',style:''},{speaker:'Guard',voice:'g',style:''}],npcs:[]};
+  // A plan of one segment per sentence or quote.
+  const units=speechSourceUnits(transcript),bySentence=validatePlan({segments:units.map(unit=>({text:unit.text,speaker:unit.kind==='narration'?'Narrator':'Guard',voice:unit.kind==='narration'?'n':'g',style:''}))},transcript,config).segments;
+  const moved=moveSoundCues(chosen,source,bySentence,transcript);
+  assert.deepEqual(moved.cues,[{segment:1,query:'page turn',trigger:'The page snapped'}]);
+  assert.deepEqual(moved.ambience,[{segment:0,query:'rain',trigger:'Rain drummed'}]);
+  assert.deepEqual(moved.music.map(entry=>[entry.segment,entry.trigger]),[[5,'And this'],[3,'']]);
+  // A plan that joins the guard's last two quotes.
+  const joined=validatePlan(resolvePlanReferences({segments:units.map(unit=>({unit_ids:[unit.id],speaker:unit.kind==='narration'?'Narrator':'Guard',voice:unit.kind==='narration'?'n':'g',style:''}))},transcript,config),transcript,config).segments;
+  assert.equal(joined.at(-1).text,'"You dropped this." "And this."');
+  const placed=applySoundCues(joined,moveSoundCues(chosen,source,joined,transcript));
+  assert.deepEqual(placed.at(-1).music.map(entry=>entry.trigger),['And this']);
+  // The placed cues pass the plan's own check of their words.
+  assert.deepEqual(validatePlan({segments:placed},transcript,config).segments.flatMap(segment=>[...(segment.sfx || []),...(segment.ambience || [])].map(cue=>cue.query)),['page turn','rain']);
 });
