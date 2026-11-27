@@ -345,3 +345,46 @@ test('voice library modal exposes dialog semantics, traps Tab focus, clears --ap
     assert.match(frontendSource,/\.et-default-overlay\{[^}]*padding-top:max\(16px,var\(--app-interactive-safe-top,env\(safe-area-inset-top,0px\)\)\)!important/);
   }finally{await h.close();}
 });
+
+test('voice library controls name the voice or character they act on',async()=>{
+  const h=await harness();
+  try{
+    await fish(h);
+    const doc=h.dom.window.document,row=[...h.root.querySelectorAll('.et-cast-row')].find(row=>row.querySelector('strong')?.textContent==='Mira');
+    row.querySelector('[data-choir-edit]').click();button(row,'Find a voice').click();
+    const opener=row.querySelector('[title="Search Fish Audio community models"]');
+    assert.equal(opener.getAttribute('aria-label'),'Find a Fish Audio voice for Mira');
+    // A renamed character renames its opener.
+    const name=row.querySelector('input[data-choir-persist]');name.value='Mira Vale';name.dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));
+    assert.equal(opener.getAttribute('aria-label'),'Find a Fish Audio voice for Mira Vale');
+    opener.click();await until(()=>doc.querySelector('.et-voice-card'));
+    const dialog=doc.querySelector('[data-et="voiceLibraryModal"] .et-modal-dialog');
+    assert.equal(dialog.querySelector('input[type="text"]').getAttribute('aria-label'),'Search Fish Audio voices');
+    assert.ok([...dialog.querySelectorAll('button')].some(node=>node.getAttribute('aria-label')==='Close voice library'));
+    const cards=[...dialog.querySelectorAll('.et-voice-card')];
+    assert.ok(cards.length>0);
+    for(const card of cards){
+      const labels=[...card.querySelectorAll('button')].map(node=>node.getAttribute('aria-label'));
+      const voice=labels.find(label=>label?.startsWith('Listen to '))?.slice('Listen to '.length);
+      assert.ok(voice && card.textContent.includes(voice),labels.join(' | '));assert.ok(labels.includes(`Use Voice: ${voice}`),labels.join(' | '));
+    }
+    const names=[...dialog.querySelectorAll('button[aria-label]')].map(node=>node.getAttribute('aria-label'));
+    assert.equal(new Set(names).size,names.length,'no two dialog buttons share a name');
+  }finally{await h.close();}
+});
+
+test('the mixer stays below Lumiverse\'s safe top area and removes its probe on teardown',async()=>{
+  const h=await harness();
+  try{
+    const doc=h.root.ownerDocument,view=doc.defaultView,real=view.getComputedStyle.bind(view);
+    // jsdom does not resolve CSS variables; the probe reads Lumiverse's safe top as a notch would set it.
+    view.getComputedStyle=(node,...rest)=>/app-interactive-safe-top/.test(node?.style?.cssText || '')?{paddingTop:'47px'}:real(node,...rest);
+    h.store.set('ui:mixer',{...(h.store.get('ui:mixer') || {}),enabled:true,x:20,y:0});
+    await h.reload();
+    const mixer=doc.querySelector('[data-choir-mixer]');
+    assert.equal(mixer.style.top,'47px');
+    assert.equal(doc.querySelectorAll('[aria-hidden="true"][style*="app-interactive-safe-top"]').length,1);
+    await h.close();
+    assert.equal(doc.querySelectorAll('[style*="app-interactive-safe-top"]').length,0);
+  }finally{await h.close().catch(()=>{});}
+});
