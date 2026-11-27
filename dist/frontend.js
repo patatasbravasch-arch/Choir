@@ -4737,6 +4737,13 @@ export async function setup(ctx) {
   let bedPrefetch=new AbortController();
   function stopBeds(kind){if(!kind){bedPrefetch.abort();bedPrefetch=new AbortController();}for(const layer of [...Object.values(beds),...fadingBeds])if(layer && (!kind || layer.kind===kind))dropBed(layer);for(const name in beds)if(!kind || name===kind)beds[name]=null;if(!kind)bedsPaused=false;showMusicCredit();}
   function pauseBeds(paused){bedsPaused=paused;for(const layer of [...Object.values(beds),...fadingBeds])if(layer?.audio){if(paused)layer.audio.pause();else playBed(layer);}syncPlayedAudio();}
+  // Lumiverse's own safe top (--app-interactive-safe-top) is read in pixels through a hidden probe,
+  // once and again on resize, so the frequent mixer repositioning never forces a style lookup.
+  let mixerSafeTop=null,mixerSafeTopProbe=null;
+  function measureMixerSafeTop(doc,view){
+    if(!mixerSafeTopProbe?.isConnected && doc?.body){mixerSafeTopProbe=doc.createElement('div');mixerSafeTopProbe.setAttribute('aria-hidden','true');mixerSafeTopProbe.style.cssText='position:fixed;top:0;left:0;width:0;height:0;visibility:hidden;pointer-events:none;padding-top:var(--app-interactive-safe-top,env(safe-area-inset-top,0px))';doc.body.append(mixerSafeTopProbe);}
+    return mixerSafeTop=mixerSafeTopProbe?parseFloat(view.getComputedStyle(mixerSafeTopProbe).paddingTop)||0:0;
+  }
   function positionMixer(){
     const collapsed=Boolean(mixerState.collapsed);
     const isEnabled=Boolean(config?.enableMixer),expanded=isEnabled && !collapsed;
@@ -4752,7 +4759,8 @@ export async function setup(ctx) {
     const view=doc?.defaultView || (typeof window!=='undefined'?window:null);
     if(!doc || !view)return;
     mixerState.x=Math.max(0,Math.min(Number(mixerState.x)||0,Math.max(0,(view?.innerWidth || 1024)-mixer.offsetWidth-10)));
-    mixerState.y=Math.max(0,Math.min(Number(mixerState.y)||0,Math.max(0,(view?.innerHeight || 768)-mixer.offsetHeight-10)));
+    const top=mixerSafeTop ?? measureMixerSafeTop(doc,view);
+    mixerState.y=Math.max(top,Math.min(Number(mixerState.y)||0,Math.max(top,(view?.innerHeight || 768)-mixer.offsetHeight-10)));
     setStyle(mixer,'left',`${mixerState.x}px`);setStyle(mixer,'top',`${mixerState.y}px`);
     if(mixer.hidden===isEnabled)mixer.hidden = !isEnabled;
     setStyle(mixer,'display',isEnabled ? 'flex' : 'none');
@@ -4765,8 +4773,8 @@ export async function setup(ctx) {
   const endDrag=()=>{if(drag){suppressMixerClick=drag.moved;drag=null;persistMixer();}};
   mixerHeader.addEventListener('pointerup',endDrag);mixerHeader.addEventListener('pointercancel',endDrag);
   const docWin=root?.ownerDocument?.defaultView || (typeof window!=='undefined'?window:null);
-  const resizeMixer=()=>positionMixer();docWin?.addEventListener('resize',resizeMixer);
-  unsubs.push(()=>{docWin?.removeEventListener('resize',resizeMixer);mixer.remove();audioContext?.close().catch(()=>{});});
+  const resizeMixer=()=>{mixerSafeTop=null;positionMixer();};docWin?.addEventListener('resize',resizeMixer);
+  unsubs.push(()=>{docWin?.removeEventListener('resize',resizeMixer);mixer.remove();mixerSafeTopProbe?.remove();audioContext?.close().catch(()=>{});});
   function voiceRate(){return normalizePlaybackRate(mixerState.playbackRate);}
   function voiceGapSetting(){return normalizeVoiceGap(mixerState.voiceGapMs);}
   // The silence goes before a spoken block only when an earlier spoken block precedes it. Sound effects and ambience are skipped over.
@@ -5711,7 +5719,7 @@ export async function setup(ctx) {
     titleWrap.append(title, subtitle);
 
     const closeBtn = document.createElement('button');
-    closeBtn.type = 'button'; closeBtn.innerHTML = ICON_CLOSE; closeBtn.setAttribute('aria-label', 'Close');
+    closeBtn.type = 'button'; closeBtn.innerHTML = ICON_CLOSE; closeBtn.setAttribute('aria-label', 'Close voice library');
     closeBtn.style.cssText = 'background:none;border:none;color:inherit;font-size:1.3em;cursor:pointer;padding:4px 8px;border-radius:4px;opacity:0.8';
     closeBtn.onclick = () => closeModal();
     header.append(titleWrap, closeBtn);
@@ -5724,6 +5732,7 @@ export async function setup(ctx) {
     const queryInput = document.createElement('input');
     queryInput.type = 'text'; queryInput.value = defaultQuery;
     queryInput.placeholder = 'Search character, anime, game, or narrator (e.g. Natsuki, Geralt, Glados)...';
+    queryInput.setAttribute('aria-label', 'Search Fish Audio voices');
     queryInput.style.cssText = 'flex:1;padding:8px 12px;border-radius:6px;border:1px solid rgba(255,255,255,0.15);background:rgba(0,0,0,0.25);color:inherit;font-size:0.95em';
 
     const searchBtn = document.createElement('button');
@@ -5857,22 +5866,23 @@ export async function setup(ctx) {
           const listenBtn = document.createElement('button');
           listenBtn.type = 'button'; listenBtn.className = 'et-btn-subtle';
           listenBtn.style.cssText = 'font-size:0.85em;padding:4px 10px;white-space:nowrap';
-          listenBtn.innerHTML = `${ICON_PLAY} Listen`;
+          listenBtn.innerHTML = `${ICON_PLAY} Listen`;listenBtn.setAttribute('aria-label', `Listen to ${item.name}`);
           listenBtn.onclick = () => {
             if (previewAudio) {
               try { previewAudio.pause(); } catch {}
               const wasCurrent = activePlayBtn === listenBtn;
-              if (activePlayBtn) activePlayBtn.innerHTML = `${ICON_PLAY} Listen`;
+              if (activePlayBtn) { activePlayBtn.innerHTML = `${ICON_PLAY} Listen`; activePlayBtn.setAttribute('aria-label', activePlayBtn.getAttribute('aria-label').replace(/^Pause /, 'Listen to ')); }
               previewAudio = null; activePlayBtn = null;
               if (wasCurrent) return;
             }
             if (item.sampleAudio) {
               const audio = new Audio(item.sampleAudio);
               previewAudio = audio; activePlayBtn = listenBtn;
-              listenBtn.innerHTML = `${ICON_PAUSE} Pause`;
-              audio.play().catch(() => { listenBtn.innerHTML = `${ICON_PLAY} Listen`; });
-              audio.onended = () => { listenBtn.innerHTML = `${ICON_PLAY} Listen`; activePlayBtn = null; previewAudio = null; };
-              audio.onerror = () => { listenBtn.innerHTML = `${ICON_PLAY} Listen`; activePlayBtn = null; previewAudio = null; };
+              const showListen = () => { listenBtn.innerHTML = `${ICON_PLAY} Listen`; listenBtn.setAttribute('aria-label', `Listen to ${item.name}`); };
+              listenBtn.innerHTML = `${ICON_PAUSE} Pause`; listenBtn.setAttribute('aria-label', `Pause ${item.name}`);
+              audio.play().catch(showListen);
+              audio.onended = () => { showListen(); activePlayBtn = null; previewAudio = null; };
+              audio.onerror = () => { showListen(); activePlayBtn = null; previewAudio = null; };
             } else {
               status(`No pre-recorded sample for "${item.name}".`);
             }
@@ -5881,7 +5891,7 @@ export async function setup(ctx) {
           const selectBtn = document.createElement('button');
           selectBtn.type = 'button'; selectBtn.className = 'et-btn-primary';
           selectBtn.style.cssText = 'font-size:0.85em;padding:5px 12px;white-space:nowrap';
-          selectBtn.textContent = 'Use Voice';
+          selectBtn.textContent = 'Use Voice'; selectBtn.setAttribute('aria-label', `Use Voice: ${item.name}`);
           selectBtn.onclick = () => {
             closeModal();
             if (disposed || chatId !== ownerChat || loadVersion !== ownerVersion) { status('The chat changed; open the voice library again in this chat.'); return; }
@@ -6010,6 +6020,7 @@ export async function setup(ctx) {
     const searchCommBtn=document.createElement('button');
     searchCommBtn.type='button';searchCommBtn.className='et-btn-subtle';
     searchCommBtn.title='Search Fish Audio community models';searchCommBtn.innerHTML=ICON_SEARCH;
+    const nameOpener=()=>searchCommBtn.setAttribute('aria-label',`Find a Fish Audio voice for ${name.value.trim() || 'this character'}`);nameOpener();name.addEventListener('input',nameOpener);
     searchCommBtn.style.cssText='padding:2px 8px';
     const doRowSearch=()=>{
       openVoiceLibraryModal({

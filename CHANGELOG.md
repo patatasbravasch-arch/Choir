@@ -2,6 +2,11 @@
 
 Release notes for Choir on the `lunch-test` and `staging` branches, newest first. A few lunch-test builds between staging.29 and staging.30 were numbered `1.1.6-lunch-test.N`.
 
+**Voice library and mixer on phones and screen readers.**
+- The Fish Audio voice library and the Set default window stay below the iPhone status bar, using Lumiverse's safe-top area. The voice library is a proper dialog: Tab stays inside it, Escape closes it and focus returns to the button that opened it.
+- Its controls now say what they act on: **Search Fish Audio voices**, **Close voice library**, **Listen to …** / **Pause …** and **Use Voice: …** for each result, and **Find a Fish Audio voice for …** on each character's search button.
+- The floating mixer can no longer be dragged under the iPhone status bar or a desktop title bar.
+
 **Group chats no longer fail with "Invalid character profile aliases."**
 - A card that writes its aliases as text (`"aliases": "Levi, Mr. Cline"`), or with an empty or overlong name, and a group chat whose cards together give one person more than 30 names, used to stop the cast from loading. Unusable aliases are now dropped, text aliases are split into names, and each person keeps at most 30.
 - The usual cause was a name line that goes on, such as "Name: Shoto Todoroki. Hero name: Shoto. Age: 25. Pro Hero, …": the whole line became one overlong name. A name now ends at the first sentence break (not after "Dr." or an initial), hero names, code names, stage names and call signs become aliases, and a name in brackets ("Dynamight") is one too.
