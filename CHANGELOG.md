@@ -4,6 +4,11 @@ Release notes for Choir, newest first. Changes since 1.1.9-staging.64 are on the
 
 ## Since 1.1.9-staging.64
 
+**Default accent.**
+- **Settings → Connections → Default accent** gives every character without an accent of its own the same accent, for example "General American English". A character's own accent always wins.
+- The default is not added when a character's style, pronunciation or the planned line already names an accent or dialect.
+- Choir uses the connection's native accent setting when it has one; otherwise the accent travels with the delivery instructions. Fish S1 voices keep their recorded accent. Leave the field empty for no default. It is saved for every chat.
+
 **Faster start, better music, better voice picks, fewer tokens.**
 - Sound effects, ambience and music are now chosen while the speakers are being cast, instead of afterwards. A new reply with sounds on starts playing one LLM answer sooner.
 - Music keywords match whole words, so "lute" no longer matches "flute" and "war" no longer matches "awkward". They also match the catalog's own tags, such as "Medieval".

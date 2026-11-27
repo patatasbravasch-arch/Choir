@@ -8,6 +8,50 @@ import {validatePlan,speechSourceUnits,transcriptFromMessage,stripAudioTags} fro
 import {speechPanel} from './fixtures/speech-panel.mjs';
 import {phoneWidget} from './fixtures/phone-widget.mjs';
 
+test('the default accent reaches narrator and NPC requests, preserves a character accent and reuses cached speech',async()=>{
+ const h=await harness();try{
+  h.store.set('settings:global',{defaultAccent:'General American English'});
+  h.connections[1].provider='fish_audio';h.connections[1].model='s2.1-pro-free';
+  h.state.providers=[
+   {id:'openai_tts',capabilities:{parameters:{instructions:{}}}},
+   {id:'fish_audio',capabilities:{parameters:{voice_direction:{}}}}
+  ];
+  const saved=h.store.get('chat:chat-a');
+  Object.assign(saved,{useStyle:false,skipMeta:false,enableSfx:false,enableAmbience:false});
+  h.store.set('chat:chat-a',saved);
+  h.message.content='At dawn. "Hello," Mira said. "Wait," the guard said.';
+  await h.reload();await h.plan();await h.play();
+  assert.match(h.synthesis.find(request=>request.voice==='n').parameters.instructions,/Accent: General American English/);
+  assert.match(h.synthesis.find(request=>request.voice==='g').parameters.instructions,/Accent: General American English/);
+  const fish=h.synthesis.find(request=>request.voice==='m');
+  assert.match(fish.text,/\[Accent: Irish\]/);assert.doesNotMatch(fish.text,/American/);
+  const count=h.synthesis.length,plans=h.requests.filter(request=>request.action==='plan').length;
+  await h.play();await h.reload();await h.play();
+  assert.equal(h.synthesis.length,count,'the default must not cause repeat synthesis on replay or reload');
+  assert.equal(h.requests.filter(request=>request.action==='plan').length,plans);
+  assert.equal(h.store.get('chat:chat-a').fixed[0].accent,'','the default must not overwrite saved actor accents');
+  assert.equal(h.store.get('chat:chat-a').fixed[2].accent,'Irish');
+ }finally{await h.close();}
+});
+
+test('Default accent is a setting on the Connections page, saved for every chat and named for screen readers',async()=>{
+ const h=await harness();try{
+  const field=h.$('defaultAccent');
+  assert.equal(field.closest('[data-choir-destination]')?.dataset.choirDestination,'connections');
+  assert.equal(field.getAttribute('aria-label'),'Default accent');assert.equal(field.maxLength,300);
+  const hint=h.root.ownerDocument.getElementById(field.getAttribute('aria-describedby'));
+  assert.match(hint?.textContent || '',/without an accent of its own/);assert.equal(h.root.ownerDocument.querySelectorAll('#choir-default-accent-hint').length,1);
+  field.value='  General American English  ';field.dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));
+  await until(()=>h.$('saveState').textContent==='Saved automatically');
+  assert.equal(h.store.get('settings:global').defaultAccent,'General American English');
+  await h.reload();assert.equal(h.$('defaultAccent').value,'General American English');
+  // New character editors show what an empty accent falls back to.
+  h.$('add').click();await until(()=>[...h.root.querySelectorAll('input')].some(input=>input.placeholder==='Default: General American English'));
+  h.$('defaultAccent').value='';h.$('defaultAccent').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));
+  await until(()=>h.$('saveState').textContent==='Saved automatically' && h.store.get('settings:global').defaultAccent==='');
+ }finally{await h.close();}
+});
+
 test('saved exact-name cast duplicates are repaired across fixed and provider lists without changing the first voice',async()=>{
  for(const mode of ['one','several']){
   const h=await harness();try{

@@ -3424,7 +3424,7 @@ function createDrawerNavigation(root) {
   const destinations={};for(const [key,title,description] of [['connections','Connections','Speech provider and voice sources'],['planner','Planner','Speaker detection and fallback'],['filters','Text filters','Choose what gets read aloud'],['performance','Performance','Buffering and request sizes'],['interface','Interface','Message buttons and mixer appearance'],['castTools','Cast tools','Defaults, additional voices and import / export']]){
     const link=button('',settingsHome);link.className='et-settings-link';el('strong',title,link);el('small',description,link);el('span','›',link);destinations[key]=page(key,title,'settings',link);
   }
-  for(const name of ['connectionMode','connection','styleParam','fishVoiceSource'])moveLabel(name,destinations.connections);move('testTts',destinations.connections);move('load',destinations.connections);
+  for(const name of ['connectionMode','connection','styleParam','defaultAccent','fishVoiceSource'])moveLabel(name,destinations.connections);move('testTts',destinations.connections);move('load',destinations.connections);
   for(const name of ['plannerMode','planner','injectPlan','decisionConnection','allowLlmFallback','plannerTokens'])moveLabel(name,destinations.planner);for(const name of ['jevKey','jevEndpoint','plannerHint','testPlanner'])move(name,destinations.planner);
   const filters=field('ignoredTags').closest('details');filters.querySelector('summary')?.remove();destinations.filters.append(...filters.childNodes);filters.remove();
   const performance=field('concurrency').closest('section');for(const name of ['concurrency','chunk','prefetch','apiBase'])moveLabel(name,destinations.performance);destinations.performance.append(field('batchSpeech').closest('.et-row'));for(const hint of [...performance.querySelectorAll(':scope>p,:scope>.et-more')])destinations.performance.append(hint);
@@ -3596,7 +3596,7 @@ const INTENSITY_WORDS={'-2':'barely there, very understated','-1':'understated, 
 const FISH_INTENSITY_WORDS={'-2':'very subtle','-1':'subtle','1':'expressive','2':'intense'};
 // Fish S1 markers have no degree; dialling down drops the loudest ones instead.
 const S1_STRONG=new Set(['shouting','screaming','hysterical','crying loudly','sobbing','laughing','angry']);
-function voiceDelivery({segment, actor, narrator = false, family, connection = {}, supported = {}, styleParam, useStyle = true, intensity = 0}) {
+function voiceDelivery({segment, actor, narrator = false, family, connection = {}, supported = {}, styleParam, useStyle = true, intensity = 0, defaultAccent = ''}) {
   const mode = characterDeliveryMode(actor, narrator);
   const modernGemini = family==='gemini' && /(?:^|\/)gemini-3\.8-flash(?:-lite)?-tts(?:$|[-:])/i.test(connection.model || '');
   const s1=family==='fish_audio' && /(?:^|\/)s1$/.test(connection.model || '');
@@ -3621,13 +3621,19 @@ function voiceDelivery({segment, actor, narrator = false, family, connection = {
   const acting=fishS2?cues.join('. '):family==='gemini'?conciseDeliveryStyle(scaled):deliveryText(scaled);
   const parameters = {};
   const supports = key => supported[key] && (!supported[key].models || supported[key].models.includes(connection.model));
-  if (actor?.accent && supports('accent')) {
+  const explicitAccent = String(actor?.accent || '').trim();
+  // A personal default must not contradict an accent already directed by the
+  // character or the planned turn. Never infer accents from the spoken text.
+  const directedAccent = /\b(?:accent|dialect)\b/i.test([actor?.style, actor?.pronunciation, segment.style].filter(Boolean).join('. '));
+  const accent = explicitAccent || (!directedAccent && typeof defaultAccent === 'string' ? defaultAccent.trim() : '');
+  if (accent && supports('accent')) {
     const allowed = supported.accent.enum || supported.accent.options;
-    if (Array.isArray(allowed) && !allowed.some(value => (value.id ?? value) === actor.accent)) throw new Error(`Accent ${actor.accent} is not supported by ${connection.name || 'this connection'}.`);
-    parameters.accent = actor.accent;
+    const accepted = !Array.isArray(allowed) || allowed.some(value => (value.id ?? value) === accent);
+    if (!accepted && explicitAccent) throw new Error(`Accent ${accent} is not supported by ${connection.name || 'this connection'}.`);
+    if (accepted) parameters.accent = accent;
   }
   const ignoreStyle = !['gemini','fish_audio'].includes(family) && styleParam === 'none';
-  const instructions = [ignoreStyle ? '' : acting, actor?.pronunciation, actor?.accent && !supports('accent') ? `Accent: ${actor.accent}` : ''].filter(Boolean).join('. ');
+  const instructions = [ignoreStyle ? '' : acting, actor?.pronunciation, accent && !parameters.accent ? `Accent: ${accent}` : ''].filter(Boolean).join('. ');
   const openRouter = connection.provider === 'openrouter_tts';
   let parameter;
   if (family === 'gemini') parameter = modernGemini || !openRouter && supports('speech_style') ? 'speech_style' : !openRouter && supports('instructions') ? 'instructions' : undefined;
@@ -3644,7 +3650,7 @@ function voiceDelivery({segment, actor, narrator = false, family, connection = {
     return event ? fishS2 ? `[${event==='short pause'?'break':event==='long pause'?'long-break':event}]` : '' : tag;
   });
   if (family === 'fish_audio' && (!parameter || !s1) && instructions) {
-    const prefix = s1 ? fishS1Cues(acting).filter(cue=>level>=0 || !S1_STRONG.has(cue)).slice(0,level<=-2?1:3).map(cue=>`(${cue})`).join('') : [...cues,...[actor?.pronunciation,actor?.accent && !supports('accent')?`Accent: ${actor.accent}`:''].filter(Boolean).map(deliveryText)].map(cue=>`[${cue}]`).join('');
+    const prefix = s1 ? fishS1Cues(acting).filter(cue=>level>=0 || !S1_STRONG.has(cue)).slice(0,level<=-2?1:3).map(cue=>`(${cue})`).join('') : [...cues,...[actor?.pronunciation,accent && !parameters.accent?`Accent: ${accent}`:''].filter(Boolean).map(deliveryText)].map(cue=>`[${cue}]`).join('');
     text = prefix ? `${prefix} ${text}` : text;
   }
   // Older Google relays accept the direction as a natural-language prompt.
@@ -4001,6 +4007,7 @@ export async function setup(ctx) {
       <label hidden>Voice connections<select data-et="connectionMode"><option value="several">Several TTS · per character</option><option value="one">One TTS · whole cast</option></select></label>
       <label>Lumiverse connection<select data-et="connection"></select></label>
       <label>Style handling<select data-et="styleParam"><option value="">Automatic</option><option value="none">Ignore style</option><option value="instructions">instructions (OpenAI)</option><option value="instruct">instruct</option><option value="prompt">prompt</option></select></label>
+      <label>Default accent<input data-et="defaultAccent" maxlength="300" placeholder="e.g. General American English" aria-label="Default accent" aria-describedby="choir-default-accent-hint"><small id="choir-default-accent-hint">Used by every character without an accent of its own, unless its style already names one. Leave empty for none.</small></label>
       <label data-et="fishVoiceSourceWrap" hidden>Voices the planner picks from<select data-et="fishVoiceSource"><option value="community">Fish community library</option><option value="own">My Fish voices</option><option value="both">Both</option></select></label>
     </div>
     <h4 class="et-subhead">Planner</h4>
@@ -4418,7 +4425,7 @@ export async function setup(ctx) {
   const paragraphPrefetchControllers=new Set();
   // Set while a chat's settings load: the editors are empty or stale until then, so nothing may be saved.
   let chatLoading=false;
-  const defaults = () => ({planner:'',connection:'',decisionConnection:'',styleParam:'',apiBase:'/api/v1',chunk:1800,batchSpeech:false,concurrency:1,plannerTokens:8192,
+  const defaults = () => ({planner:'',connection:'',decisionConnection:'',styleParam:'',defaultAccent:'',apiBase:'/api/v1',chunk:1800,batchSpeech:false,concurrency:1,plannerTokens:8192,
     prefetch:1,normalizeLoudness:true,skipMeta:true,allowLlmFallback:false,injectPlan:'off',sectionButtons:false,paranoidMode:false,connectionMode:'several',enableMixer:false,singleVoices:{},
     extraVoices:'',ignoredTags:'',useStyle:true,auto:false,autoPlan:false,showAutoPlanAction:false,muteNarrator:false,enableSfx:true,enableAmbience:true,enableMusic:false,loopMusic:false,freesoundApiKey:'',npcPolicy:{mode:'llm',route:'',voice:'',voices:[]},fishVoiceSource:'community',plannerMode:'llm',useFastClassifier:false,useJev:false,jevApiKey:'',jevEndpoint:'https://api.typesafe.ai/v1',planBatchChars:3600,planBatchUnits:24,retention:'forever',readAlong:'off',followNarration:false,actingIntensity:0,casts:{},fixed:[
       {speaker:'Narrator',voice:'Charon',style:'Clear, measured narration'},
@@ -5136,7 +5143,7 @@ export async function setup(ctx) {
   const settingsKey = id => `chat:${id}`;
   const GLOBAL_SETTINGS_KEY='settings:global';
   const CAPTURED_DEFAULTS_KEY='settings:captured-defaults';
-  const preferenceFields=['planner','decisionConnection','connection','connectionMode','enableMixer','styleParam','apiBase','chunk','batchSpeech','plannerTokens','retention','concurrency','prefetch','normalizeLoudness','skipMeta','allowLlmFallback','injectPlan','sectionButtons','paranoidMode','extraVoices','extraVoiceRoutes','useStyle','auto','autoPlan','showAutoPlanAction','ignoredTags','fishVoiceSource','plannerMode','useFastClassifier','useJev','jevEndpoint','enableSfx','enableAmbience','enableMusic','loopMusic','freesoundApiKey','readAlong','followNarration','actingIntensity'];
+  const preferenceFields=['planner','decisionConnection','connection','connectionMode','enableMixer','styleParam','defaultAccent','apiBase','chunk','batchSpeech','plannerTokens','retention','concurrency','prefetch','normalizeLoudness','skipMeta','allowLlmFallback','injectPlan','sectionButtons','paranoidMode','extraVoices','extraVoiceRoutes','useStyle','auto','autoPlan','showAutoPlanAction','ignoredTags','fishVoiceSource','plannerMode','useFastClassifier','useJev','jevEndpoint','enableSfx','enableAmbience','enableMusic','loopMusic','freesoundApiKey','readAlong','followNarration','actingIntensity'];
   const defaultVoiceFields=['voice','route','gender','style','accent','deliveryMode','excluded'];
   let capturedDefaults=null,defaultOperation=false,defaultsRevision=0;
   let closeDefaultEditor;
@@ -6228,7 +6235,7 @@ export async function setup(ctx) {
     pronunciation.addEventListener('input',promoteNameMapping);pronunciation.addEventListener('change',promoteNameMapping);
     sayAs.addEventListener('input',updatePronunciationHint);sayAsName.addEventListener('change',updatePronunciationHint);
     for(const node of [name,aliases])node.addEventListener('input',()=>{refreshPronunciationTargets();updatePronunciationHint();});updatePronunciationHint();
-    const accent=document.createElement('input');accent.value=actor.accent || '';accent.maxLength=300;accent.placeholder='e.g. Irish, light Dublin accent';
+    const accent=document.createElement('input');accent.value=actor.accent || '';accent.maxLength=300;accent.placeholder=config.defaultAccent?`Default: ${config.defaultAccent}`:'e.g. Irish, light Dublin accent';
     const deliveryMode=document.createElement('select');deliveryMode.dataset.choirDeliveryMode='';option(deliveryMode,'auto','Automatic acting');option(deliveryMode,'base','Base style only');option(deliveryMode,'off','No tone directions');deliveryMode.value=characterDeliveryMode(actor,normalizeName(actor.speaker)==='narrator');
     deliveryMode.title='Base style only ignores planner emotions. Accents and pronunciation remain active in every mode. Narrator defaults to steady narration.';
     const excluded=document.createElement('input');excluded.type='checkbox';excluded.checked=Boolean(actor.excluded);
@@ -6367,7 +6374,7 @@ export async function setup(ctx) {
       singleVoices:config.connectionMode==='one'?{...config.singleVoices,[scope(config)]:Object.fromEntries([...castRows,...npcRows].filter(v=>v.row.isConnected || v.row.parentElement).map(v=>v.voiceChoice()))}:config.singleVoices,
       casts:{...config.casts,[scope(config)]:npcRows.filter(v=>root.contains(v.row)).map(v=>v.read())},
       planner:$('planner').value,connection:$('connection').value,decisionConnection:$('decisionConnection')?$('decisionConnection').value:(config.decisionConnection||''),
-      styleParam:$('styleParam').value,apiBase:$('apiBase').value.trim(),chunk:Number($('chunk').value),
+      styleParam:$('styleParam').value,defaultAccent:$('defaultAccent').value.trim().slice(0,300),apiBase:$('apiBase').value.trim(),chunk:Number($('chunk').value),
       plannerTokens:Number($('plannerTokens').value),retention:$('retention').value,batchSpeech:$('batchSpeech').checked,concurrency:Number($('concurrency').value),
       prefetch:Number($('prefetch').value),normalizeLoudness:$('normalizeLoudness').checked,skipMeta:$('skipMeta').checked,allowLlmFallback:$('allowLlmFallback').checked,injectPlan:$('injectPlan').value,sectionButtons:$('sectionButtons').checked,enableMixer:Boolean($('enableMixer')?.checked),
       extraVoices:$('extraVoices').value,ignoredTags:$('ignoredTags').value,useStyle:$('useStyle').checked,auto:$('auto').checked,muteNarrator:Boolean(config.muteNarrator),enableSfx:$('enableSfx')?Boolean($('enableSfx').checked):(config.enableSfx!==false),enableAmbience:$('enableAmbience').checked,enableMusic:$('enableMusic').checked,loopMusic:$('loopMusic').checked,readAlong:$('readAlong').value,followNarration:$('followNarration').checked,actingIntensity:normalizeActingIntensity($('actingIntensity').value),freesoundApiKey:$('freesoundApiKey')?$('freesoundApiKey').value.trim():(config.freesoundApiKey||''),fishVoiceSource:$('fishVoiceSource').value,plannerMode:$('plannerMode')?$('plannerMode').value:resolvePlannerMode(config),useFastClassifier:$('plannerMode')?$('plannerMode').value==='heuristic':Boolean(config.useFastClassifier),useJev:$('plannerMode')?$('plannerMode').value==='jev':Boolean(config.useJev),jevApiKey:$('jevKey')?$('jevKey').value.trim():(config.jevApiKey||''),jevEndpoint:$('jevEndpoint')?$('jevEndpoint').value.trim():(config.jevEndpoint||'')},activeCharacterCard || {});
@@ -6494,7 +6501,7 @@ export async function setup(ctx) {
     }
   }
   function setFields() {
-    for(const name of ['planner','connection','decisionConnection','fishVoiceSource','styleParam','apiBase','chunk','plannerTokens','extraVoices','ignoredTags','retention'])if($(name))$(name).value=config[name] || '';
+    for(const name of ['planner','connection','decisionConnection','fishVoiceSource','styleParam','defaultAccent','apiBase','chunk','plannerTokens','extraVoices','ignoredTags','retention'])if($(name))$(name).value=config[name] || '';
     $('connectionMode').value=config.connectionMode;
     $('useStyle').checked=config.useStyle;$('auto').checked=config.auto;
     $('showAutoPlanAction').checked=Boolean(config.showAutoPlanAction);
@@ -6524,7 +6531,7 @@ export async function setup(ctx) {
     if(!value)void refreshMessageDownloads();
     if(!value){scheduleAutoReplies();clearReadAlong();}
     for (const name of ['save','latest','load','testPlanner','add','reset','connection','connectionMode','apply'])if($(name))$(name).disabled=value;
-    for (const name of ['planner','plannerMode','decisionConnection','fishVoiceSource','jevKey','jevEndpoint','styleParam','apiBase','chunk','plannerTokens','extraVoices','useStyle','useFastClassifier','planJson','retention','allowLlmFallback','prefetch','normalizeLoudness','skipMeta','sectionButtons','enableSfx','enableAmbience','enableMusic','loopMusic','freesoundApiKey','testTts','importCast'])if($(name))$(name).disabled=value;
+    for (const name of ['planner','plannerMode','decisionConnection','fishVoiceSource','jevKey','jevEndpoint','styleParam','defaultAccent','apiBase','chunk','plannerTokens','extraVoices','useStyle','useFastClassifier','planJson','retention','allowLlmFallback','prefetch','normalizeLoudness','skipMeta','sectionButtons','enableSfx','enableAmbience','enableMusic','loopMusic','freesoundApiKey','testTts','importCast'])if($(name))$(name).disabled=value;
     updateTransport();
     $('batchSpeech').disabled=value;if($('concurrency'))$('concurrency').disabled=value;
     for(const node of [...root.querySelectorAll('.et-cast-row input,.et-cast-row select,.et-cast-row button'),...$('npcPolicyRoot').querySelectorAll('input,select')])node.disabled=value;
@@ -7428,7 +7435,7 @@ export async function setup(ctx) {
     const family=detectProvider(route);
     const legacyMapping=actor && namePronunciation({speaker:actor.speaker,sayAsName:actor.sayAsName,pronunciation:actor.pronunciation});
     const spoken={...segment,text:respellNames(segment.text,pronunciationActors(snapshot))};
-    const delivery=voiceDelivery({segment:spoken,actor:legacyMapping?{...actor,pronunciation:''}:actor,narrator:normalizeName(segment.speaker)==='narrator',family,connection,supported,styleParam:snapshot.styleParam,useStyle:snapshot.useStyle!==false,intensity:snapshot.actingIntensity});
+    const delivery=voiceDelivery({segment:spoken,actor:legacyMapping?{...actor,pronunciation:''}:actor,narrator:normalizeName(segment.speaker)==='narrator',family,connection,supported,styleParam:snapshot.styleParam,useStyle:snapshot.useStyle!==false,defaultAccent:snapshot.defaultAccent,intensity:snapshot.actingIntensity});
     return {segment:{...spoken,route,style:delivery.style},text:delivery.text,connection,parameters:delivery.parameters};
   }
   function unisonLevels(segment){return speechMembers(segment).map(member=>[member.speaker,mixerVolume(1,member.speaker,mixerState.channels),speakerExcluded(member.speaker)]);}
