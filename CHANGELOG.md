@@ -4,7 +4,7 @@ Release notes for Choir on the `lunch-test` and `staging` branches, newest first
 
 **Voice library and mixer on phones and screen readers.**
 - The Fish Audio voice library and the Set default window stay below the iPhone status bar, using Lumiverse's safe-top area. The voice library is a proper dialog: Tab stays inside it, Escape closes it and focus returns to the button that opened it.
-- Its controls now say what they act on: **Search Fish Audio voices**, **Close voice library**, **Listen to …** / **Pause …** and **Use Voice: …** for each result, and **Find a Fish Audio voice for …** on each character's search button.
+- Its controls now say what they act on: **Search Fish Audio voices**, **Close voice library**, **Listen to …** / **Pause …** and **Use Voice: …** for each result (with the voice's author, since many Fish Audio voices share a name), and **Find a Fish Audio voice for …** on each character's search button.
 - The floating mixer can no longer be dragged under the iPhone status bar or a desktop title bar.
 
 **Group chats no longer fail with "Invalid character profile aliases."**
