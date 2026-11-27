@@ -1456,11 +1456,37 @@ function castingPrompt(units, config, context) {
     {role:'user',content:`Cast:\n${cast.join('\n')}${actors.some(actor=>[actor.speaker,...(actor.aliases || [])].some(name=>String(name ?? '').includes('|')))?`\n(${mark} is part of a name; copy it exactly, never as |.)`:''}\n\nEarlier chat (context only):\n${context}\n\nReply to cast (indented lines are narration):\n${lines.join('\n')}`}];
 }
 
-// Voices whose name, description or tags share the most words with the planner's description come first;
-// ties keep catalogue order. Gender words are left out (the candidates already match it).
+// The words the planner describes a voice with, and the words catalogues use for the same sound
+// (Gemini says Gravelly, Mature, Youthful; Fish tags say raspy, husky, deep).
+const VOICE_WORD_FAMILIES=[
+  ['young','youthful','youth','teen','teenage','childlike','boyish','girlish','juvenile'],
+  ['old','elderly','aged','older','senior','mature','grizzled','weathered'],
+  ['middle-aged','mature','adult'],
+  ['gruff','gravelly','raspy','rough','husky','hoarse','harsh','grizzled','grainy'],
+  ['deep','low','bass','baritone','resonant','booming'],
+  ['warm','friendly','kind','caring','welcoming','gentle'],
+  ['soft','gentle','quiet','breathy','tender','delicate','hushed','whispery'],
+  ['calm','even','steady','measured','composed','smooth','easy-going','relaxed','soothing'],
+  ['bright','cheerful','upbeat','bubbly','lively','sunny','perky'],
+  ['energetic','excitable','lively','upbeat','enthusiastic','peppy','animated'],
+  ['firm','stern','authoritative','commanding','confident','assertive','forward','strong','serious'],
+  ['clear','crisp','articulate','informative','knowledgeable','precise'],
+  ['casual','easy-going','breezy','laid-back','relaxed'],
+  ['smooth','silky','velvety','sultry','suave'],
+  ['cold','icy','aloof','detached','flat'],
+  ['playful','cheeky','mischievous','teasing','sassy','witty'],
+  ['dark','sinister','menacing','ominous','gloomy']
+];
+const VOICE_WISH_SKIP=new Set(['female','male','neutral','voice','voiced','and','the','with','but','for','very','quite','slightly','bit','tone','sounding','speaking']);
+const wholeWordIn=(word,text)=>new RegExp(`(?<![\\p{L}\\p{N}])${escapePattern(word)}(?![\\p{L}\\p{N}])`,'iu').test(text);
+// Voices whose name, description or tags best match the planner's description come first; ties
+// keep catalogue order. A word the voice names counts 2, a related word 1, so "old; gruff" finds
+// Mature and Gravelly. Whole words only: "old" is not "bold", "low" is not "yellow".
+// Gender words are left out (the candidates already match it).
 function rankVoices(voices,wish){
-  const words=(String(wish || '').toLowerCase().match(/[a-z][a-z-]{2,}/g) || []).filter(word=>!['female','male','neutral','voice'].includes(word));
-  const score=voice=>{const text=[voice.id,voice.name,voice.description,...(voice.tags || [])].join(' ').toLowerCase();return words.filter(word=>text.includes(word)).length;};
+  const words=[...new Set((String(wish || '').toLowerCase().match(/[a-z][a-z-]{2,}/g) || []).filter(word=>!VOICE_WISH_SKIP.has(word)))];
+  const related=new Map(words.map(word=>[word,VOICE_WORD_FAMILIES.filter(family=>family.includes(word)).flat().filter(other=>other!==word)]));
+  const score=voice=>{const text=[voice.id,voice.name,voice.description,...(voice.tags || [])].join(' ');return words.reduce((total,word)=>total+(wholeWordIn(word,text)?2:related.get(word).some(other=>wholeWordIn(other,text))?1:0),0);};
   return voices.map((voice,index)=>({voice,index,score:score(voice)})).sort((a,b)=>b.score-a.score || a.index-b.index).map(({voice})=>voice);
 }
 
@@ -1979,17 +2005,29 @@ const secondsOf = length => String(length || '').split(':').reduce((total, part)
 // Music downloads are capped at 25 MB; at Incompetech's 320 kbps that is about 10 minutes,
 // so hour-long pieces (~120 MB) are never picked only to fail. Unlisted lengths stay eligible.
 const MUSIC_MAX_SECONDS = 600;
+// Music is a quiet bed under speech and it loops, so a sting, a piece under a minute (it would
+// restart at once) or a track with a singing voice comes only after every suitable piece, unless
+// the request asks for one. Keywords match whole words, singular or plural ("lute" is not "flute"),
+// in the title, description, instruments and the catalog's own feel tags ("Medieval", "Ren Faire").
+const SUNG_MUSIC = /\b(?:voices?|vocals?|vocalist|singers?|singing)\b/i;
+const SUNG_REQUEST = /^(?:voices?|vocals?|vocalist|singers?|singing|songs?|choirs?|chants?|chanting)$/;
+const musicKeyword = word => {
+  const forms = [...new Set([word, word.replace(/s$/, '')])].filter(Boolean).map(escapePattern);
+  return new RegExp(`(?<![\\p{L}\\p{N}])(?:${forms.join('|')})(?:s|es)?(?![\\p{L}\\p{N}])`, 'iu');
+};
 function rankMusic(pieces, {feels=[], genres=[], keywords=[]}={}, n=10) {
-  const wantFeels = feels.map(feel => feel.toLowerCase()), wantGenres = genres.map(genre => genre.toLowerCase()), words = keywords.map(word => word.toLowerCase());
+  const wantFeels = feels.map(feel => feel.toLowerCase()), wantGenres = genres.map(genre => genre.toLowerCase()), words = keywords.map(word => word.toLowerCase().trim()).filter(Boolean);
+  const patterns = words.map(musicKeyword), sungWanted = words.some(word => SUNG_REQUEST.test(word)), stingWanted = wantGenres.includes('stings');
   return (Array.isArray(pieces) ? pieces : []).filter(piece => piece?.filename && piece.title && secondsOf(piece.length) <= MUSIC_MAX_SECONDS).map(piece => {
-    const pieceFeels = String(piece.feel || '').split(',').map(feel => feel.trim().toLowerCase());
-    const text = [piece.title, piece.description, piece.instruments].join(' ').toLowerCase();
+    const seconds = secondsOf(piece.length), pieceFeels = String(piece.feel || '').split(',').map(feel => feel.trim().toLowerCase());
+    const text = [piece.title, piece.description, piece.instruments, piece.feel].join(' ');
     const score = 3 * wantFeels.filter(feel => pieceFeels.includes(feel)).length
       + (wantGenres.includes(String(MUSIC_GENRES[piece.genre] || '').toLowerCase()) ? 2 : 0)
-      + words.filter(word => text.includes(word)).length
-      + (secondsOf(piece.length) >= 90 ? 0.5 : 0);
-    return {piece, score};
-  }).sort((a, b) => b.score - a.score).slice(0, n).map(({piece}) => piece);
+      + patterns.filter(pattern => pattern.test(text)).length
+      + (seconds >= 90 ? 0.5 : 0);
+    const bed = (stingWanted || MUSIC_GENRES[piece.genre] !== 'Stings' && !(piece.length && seconds < 60)) && (sungWanted || !SUNG_MUSIC.test(String(piece.instruments || '')));
+    return {piece, score, bed};
+  }).sort((a, b) => b.bed - a.bed || b.score - a.score).slice(0, n).map(({piece}) => piece);
 }
 
 const AMBIENCE_LIMIT = 3, MUSIC_LIMIT = 3;
@@ -2018,20 +2056,33 @@ function soundCueLimit(segments) {
   return Math.min(12, Math.max(2, Math.ceil(characters / 400)));
 }
 
-function soundCuePrompt(segments, {music=false, currentMusic=null}={}) {
+// sounds:false asks for music alone: the reply wrote its own effects and ambience, or there is
+// no Freesound key to play them. The parts that change with each text come last, so the
+// instructions before them stay one prefix a provider can cache.
+function soundCuePrompt(segments, {music=false, currentMusic=null, sounds=true}={}) {
   const playing = music && currentMusic ? [currentMusic.title && `"${currentMusic.title}"`, currentMusic.feels?.length && `(${currentMusic.feels.join(', ')})`].filter(Boolean).join(' ') : '';
+  const musicShape = '{"segment":0,"trigger":"exact words","feels":["Mysterious"],"genres":["Soundtrack"],"keywords":["harp","forest"]}';
+  const now = [sounds && `Return at most ${soundCueLimit(segments)} cues for this text.`, playing && `Music ${playing} is already playing from the previous text and carries on: return a music entry only when this text clearly changes the mood or setting, otherwise return no music entries. Check later parts of this text too; the opening may match the current music even when the ending needs a replacement.`].filter(Boolean).join(' ');
+  if (!sounds) return [
+    {role:'system',content:`You choose the background music for an audiobook. Return ONLY JSON {"cues":[],"ambience":[],"music":[${musicShape}]}.
+segment is the index of the numbered segment where the music starts. trigger copies 2 to 6 consecutive words exactly as written in that segment, in the original language, from the start of the sentence or clause where the mood begins; the music starts right before those words.
+${MUSIC_RULES}
+Return {"cues":[],"ambience":[],"music":[]} when nothing fits.${now ? `\n${now}` : ''}`},
+    {role:'user',content:JSON.stringify({segments:segments.map((segment, index) => ({index, speaker:segment.speaker, text:segment.text}))})}
+  ];
   return [
-    {role:'system',content:`You are the Foley editor for an audiobook. Choose short sound effects and looping background ambience that make the scene audible. Return ONLY JSON {"cues":[{"segment":0,"trigger":"exact words","query":"freesound search"}],"ambience":[{"segment":0,"trigger":"exact words","query":"freesound search"},{"segment":3,"trigger":"exact words","stop":true}]${music?',"music":[{"segment":0,"trigger":"exact words","feels":["Mysterious"],"genres":["Soundtrack"],"keywords":["harp","forest"]}]':''}}.
+    {role:'system',content:`You are the Foley editor for an audiobook. Choose short sound effects and looping background ambience that make the scene audible. Return ONLY JSON {"cues":[{"segment":0,"trigger":"exact words","query":"freesound search"}],"ambience":[{"segment":0,"trigger":"exact words","query":"freesound search"},{"segment":3,"trigger":"exact words","stop":true}]${music?`,"music":[${musicShape}]`:''}}.
 Choose only concrete physical sounds that happen in the scene as it is told: objects, movement, impacts, doors, footsteps, weather, fire, water, animals, vehicles, machines, weapons, crowds. Skip sounds that are remembered, imagined, hypothetical, negated or metaphorical. Skip voices and vocal sounds such as speech, laughter, sighs, gasps, screams and singing, because the voice actors perform those. Skip music. Skip quiet gestures, postures and looks that a listener would not hear, such as hands in pockets, nodding, shrugging, smiling, glancing or settling into a seat: choose a sound only when a sound file of it would be clearly recognizable.
 segment is the index of the numbered segment where the sound happens. trigger copies 2 to 6 consecutive words exactly as written in that segment, in the original language, from the start of the sentence or clause where the sound happens; the effect plays right before those words. query is an English Freesound search of 1 to 3 words naming the sound source and action the way sound files are named, such as "door slam", "bottle clink", "egg crack" or "sword clash", whatever language the story uses. Use the plain words sound libraries use, such as "couch creak" rather than "couch scramble". Never add places or scene details: every search word must match.
 For sound effects, keep each spoken phrase intact. Anchor at a sentence start, after clause punctuation (comma, semicolon, colon or dash), or at a conjunction that begins a complete action group, such as "and slid" or "as the glass shattered". Include the subject with its action; never insert an effect between a name/pronoun and its verb, inside a noun phrase, or inside a quoted utterance. For "Once she took the bite, Kellin set the plate back on the walnut edge and slid his hand beneath the hoodie", use "Kellin set the plate" or "and slid his hand", never "set the plate" after Kellin. If the action has no nearby clean break, use the start of its sentence.
-Return at most ${soundCueLimit(segments)} cues in story order, at most one per sentence. Prefer fewer, clearly audible moments.
+Return cues in story order, at most one per sentence. Prefer fewer, clearly audible moments.
 ambience entries follow the same segment, trigger and query rules but start a quiet looping background bed for a sustained environment the scene clearly stays in, such as "rain", "tavern crowd", "forest birds", "wind" or "fire crackle". A bed is never music, a radio, a band or singing: music has its own track. A bed starts right before its trigger words and lasts until the next ambience entry or the end of the text; an entry with "stop":true instead of a query ends it when the scene moves somewhere quiet. Return at most ${AMBIENCE_LIMIT} ambience entries in story order, none for brief sounds.${music?`
-music entries follow the same segment and trigger rules but start instrumental background music that sits quietly under the narration and suits the mood and setting. Music plays at the same time as any ambience bed, so its feels must agree with that bed and the scene: no cheerful music over a storm, a funeral or a fight. feels lists 1 to 3 of: ${MUSIC_FEELS.join(', ')}. genres lists 1 or 2 of: ${Object.values(MUSIC_GENRES).join(', ')}. keywords lists 2 to 5 English words naming fitting instruments, mood or setting, such as "piano", "romantic", "lute", "tavern" or "space". Music lasts until the next music entry or the end of the text; an entry with "stop":true instead ends it. Read the entire text as a mood timeline before choosing cues. Return at most ${MUSIC_LIMIT} music entries in story order: one for the opening mood when needed, then one at each clear sustained mood change, including changes within the SAME segment or message. Do not let the opening mood decide the soundtrack for the whole message. For example, if a frightening encounter gives way to a tender romantic scene, start with Eerie/Suspenseful music, then use Calming/Relaxed music with romantic piano or strings at the exact words where tenderness begins. Use different feels and keywords for distinct moods. Keep one track through minor emotional beats and brief dialogue; use stop:true when silence fits better.${playing?` Music ${playing} is already playing from the previous text and carries on: return a music entry only when this text clearly changes the mood or setting, otherwise return no music entries. Check later parts of this text too; the opening may match the current music even when the ending needs a replacement.`:''}`:''}
-Return {"cues":[],"ambience":[]${music?',"music":[]':''}} when nothing fits.`},
+${MUSIC_RULES}`:''}
+Return {"cues":[],"ambience":[]${music?',"music":[]':''}} when nothing fits.${now ? `\n${now}` : ''}`},
     {role:'user',content:JSON.stringify({segments:segments.map((segment, index) => ({index, speaker:segment.speaker, text:segment.text}))})}
   ];
 }
+const MUSIC_RULES = `music entries follow the same segment and trigger rules but start instrumental background music that sits quietly under the narration and suits the mood and setting. Music plays at the same time as any ambience bed, so its feels must agree with that bed and the scene: no cheerful music over a storm, a funeral or a fight. feels lists 1 to 3 of: ${MUSIC_FEELS.join(', ')}. genres lists 1 or 2 of: ${Object.values(MUSIC_GENRES).join(', ')}. keywords lists 2 to 5 English words naming fitting instruments, mood or setting, such as "piano", "romantic", "lute", "tavern" or "space". Music lasts until the next music entry or the end of the text; an entry with "stop":true instead ends it. Read the entire text as a mood timeline before choosing cues. Return at most ${MUSIC_LIMIT} music entries in story order: one for the opening mood when needed, then one at each clear sustained mood change, including changes within the SAME segment or message. Do not let the opening mood decide the soundtrack for the whole message. For example, if a frightening encounter gives way to a tender romantic scene, start with Eerie/Suspenseful music, then use Calming/Relaxed music with romantic piano or strings at the exact words where tenderness begins. Use different feels and keywords for distinct moods. Keep one track through minor emotional beats and brief dialogue; use stop:true when silence fits better.`;
 
 function parseSoundCues(content, segments) {
   const text = String(content || '').replace(/<(think|analysis|reasoning)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,'').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
@@ -2062,6 +2113,42 @@ function parseSoundCues(content, segments) {
     return cue ? [{segment:entry.segment, ...cue[0]}] : [];
   });
   return {cues:valid(parsed.cues).slice(0, soundCueLimit(segments)), ambience:valid(parsed.ambience, 'ambience').slice(0, AMBIENCE_LIMIT), music:valid(parsed.music, 'music').slice(0, MUSIC_LIMIT)};
+}
+
+// Sounds are chosen while the speakers are still being cast, on the reply's own pieces: each
+// quote alone, and narration in runs, as the plan joins it. moveSoundCues then gives each cue to
+// the plan segment that holds its words.
+function soundSourceSegments(transcript) {
+  const segments = [];
+  for (const unit of speechSourceUnits(transcript)) {
+    const last = segments.at(-1);
+    if (last && unit.kind === 'narration' && last.kind === 'narration') { last.end = unit.end; last.text = transcript.slice(last.start, last.end); }
+    else segments.push({kind:unit.kind, speaker:unit.kind === 'narration' ? 'Narrator' : 'Character', text:unit.text, start:unit.start, end:unit.end});
+  }
+  return segments;
+}
+// from: soundSourceSegments(transcript); to: the plan's segments, consecutive pieces of the same transcript.
+function moveSoundCues({cues=[], ambience=[], music=[]}={}, from, to, transcript) {
+  const spans = [];let cursor = 0;
+  for (const segment of to) {
+    const text = String(segment.text || '').trim(), at = transcript.indexOf(text, cursor);
+    spans.push(at < 0 ? null : {end:at + text.length});
+    if (at >= 0) cursor = at + text.length;
+  }
+  const place = entries => entries.flatMap(entry => {
+    const source = from[entry.segment];
+    if (!source) return [];
+    const at = source.start + Math.max(0, cueOffset(source.text, entry.trigger));
+    let index = spans.findIndex(span => span && at < span.end);
+    // A plan segment without the cue's words gives way to the nearest one that has them.
+    if (index < 0 || entry.trigger && cueOffset(String(to[index].text || ''), entry.trigger) < 0) {
+      const holding = to.flatMap((segment, i) => !entry.trigger || cueOffset(String(segment.text || ''), entry.trigger) >= 0 ? [i] : []);
+      if (!holding.length) return [];
+      index = holding.reduce((best, i) => Math.abs(i - index) < Math.abs(best - index) ? i : best);
+    }
+    return [{...entry, segment:index}];
+  });
+  return {cues:place(cues), ambience:place(ambience), music:place(music)};
 }
 
 function applySoundCues(segments, {cues=[], ambience=[], music=[]}={}) {
@@ -7015,6 +7102,8 @@ export async function setup(ctx) {
         transcript=replacePersonaMacro(transcript,name);context=replacePersonaMacro(context,name);
         snapshot=personaFallbackCast(snapshot,name);
       }
+      // Sound choices need only the reply's words: they run while the speakers are cast.
+      const sounds=startSoundCues(transcript,ctrl,token,written);
       // With every quote covered by the block, no planner (LLM or Jev) is asked.
       const writtenRows=written?injectedCastRows(transcript,written):null;
       let fastPlan = null;
@@ -7099,7 +7188,7 @@ export async function setup(ctx) {
       // Validate the complete original reply before audio or cast persistence.
       const validated=validatePlan({segments:combined},transcript,snapshot);
       plan={...validated,warning:jevFailure,...(guessed?{guessed}:{})};planSource={messageId,content,transcript,chatId:targetChat,soundCues:false,soundCueWarning:''};
-      const cued=await cuePlannedSegments(plan.segments,ctrl,token,written);
+      const cued=await sounds.place(plan.segments);
       if(token!==revision || ctrl.signal.aborted)return;
       plan.segments=cued.segments;planSource.soundCues=cued.checked;planSource.soundCueWarning=cued.warning || '';
       rememberPlanCast(validated);
@@ -7526,23 +7615,32 @@ export async function setup(ctx) {
   const missingFoleyKey=snapshot=>soundsEnabled(snapshot) && !freesoundKey(snapshot)?'Sound effects and ambience need a Freesound API key in Playback → Soundscape. Speech continues.':'';
   async function chooseSoundCues(segments,signal,onStage=status,currentMusic,written=null){
     onStage('Choosing sound effects…');
-    const result=await rpc('sfx',{segments:segments.map(({speaker,text})=>({speaker,text})),connectionId:config.planner,music:config.enableMusic===true,...(currentMusic?{currentMusic}:{}),...(written?{injectedCues:injectedSoundCues(segments,written)}:{})},signal,60000,
+    // Without a Freesound key only music can play, so only music is asked for.
+    const result=await rpc('sfx',{segments:segments.map(({speaker,text})=>({speaker,text})),connectionId:config.planner,music:config.enableMusic===true,sounds:Boolean(freesoundKey(config)),...(currentMusic?{currentMusic}:{}),...(written?{injectedCues:injectedSoundCues(segments,written)}:{})},signal,60000,
       progress=>onStage(`Choosing sound effects: ${progress.stage}${progress.model?` · ${progress.model}`:''}`));
     // Music alone needs no Freesound key; Freesound sounds without one would only fail later.
     return freesoundKey(config)?result:{...result,cues:[],ambience:[]};
   }
   // The music playing at the end of earlier text, so the next sound request keeps it unless the scene changes.
   const lastMusic=entries=>{const entry=(entries || []).filter(entry=>!entry.stop).at(-1);return entry && {title:'',feels:entry.feels};};
-  // Sound effects are optional: a failed choice never blocks speech.
-  async function cuePlannedSegments(segments,ctrl,token,written=null){
-    if(!soundCuesWanted(config))return {segments,checked:false};
-    const currentMusic=continuousMusic() && beds.music && {title:beds.music.title || '',feels:beds.music.feels};
-    try{return {segments:applySoundCues(segments,await chooseSoundCues(segments,ctrl.signal,status,currentMusic,written)),checked:true};}
-    catch(error){
-      if(ctrl.signal.aborted || token!==revision)throw error;
-      const warning=`SFX skipped: ${error.message}. Speech continues. Use Plan latest to retry sound-effect choices.`;
-      showFoleyStatus(warning);return {segments,checked:false,warning};
-    }
+  // Sound effects are optional: a failed choice never blocks speech. They are chosen on the
+  // reply's own pieces while the speakers are cast; place() then moves the cues onto the plan.
+  function startSoundCues(transcript,ctrl,token,written=null){
+    if(!soundCuesWanted(config))return {place:async segments=>({segments,checked:false})};
+    const source=soundSourceSegments(transcript),currentMusic=continuousMusic() && beds.music && {title:beds.music.title || '',feels:beds.music.feels};
+    // Planning progress keeps the status line; sound progress shows once only the sounds are left.
+    let shown=false,settled=false;
+    const work=chooseSoundCues(source,ctrl.signal,stage=>{if(shown)status(stage);},currentMusic,written).then(result=>({result}),error=>({error})).finally(()=>{settled=true;});
+    return {place:async segments=>{
+      if(!settled){shown=true;status('Choosing sound effects…');}
+      const {result,error}=await work;
+      if(error){
+        if(ctrl.signal.aborted || token!==revision)throw error;
+        const warning=`SFX skipped: ${error.message}. Speech continues. Use Plan latest to retry sound-effect choices.`;
+        showFoleyStatus(warning);return {segments,checked:false,warning};
+      }
+      return {segments:applySoundCues(segments,moveSoundCues(result,source,segments,transcript)),checked:true};
+    }};
   }
   const foleyWarning=warnings=>warnings?.length?` SFX skipped: ${warnings.join('; ')}.`:'';
   function showFoleyStatus(message='',error=true){

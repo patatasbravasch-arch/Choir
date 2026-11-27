@@ -1317,11 +1317,34 @@ test('Fish voice IDs can be assigned, described, auditioned and restored in both
  }
 });
 
+test('sound choices are asked while the speakers are cast and their cues land on the plan\'s segments',async()=>{
+ const h=await harness();try{
+  await configureFoley(h);h.message.content='Rain drummed on the roof. The page snapped under her thumb. "Wait," the guard said.';
+  h.state.held=true;h.$('latest').click();
+  // The planner has not answered, and the sound request is already out.
+  await until(()=>h.requests.some(request=>request.action==='plan'));
+  await until(()=>h.requests.some(request=>request.action==='sfx'));
+  const planning=h.requests.find(request=>request.action==='plan'),transcript=planning.input.transcript;
+  assert.deepEqual(h.requests.find(request=>request.action==='sfx').input.segments.map(segment=>segment.text),['Rain drummed on the roof. The page snapped under her thumb.','"Wait,"','the guard said.']);
+  assert.doesNotMatch(h.$('status').textContent,/sound effects/i);
+  h.state.held=false;
+  h.emitBackend({namespace:'choir',id:planning.id,result:validatePlan({segments:speechSourceUnits(transcript).map(unit=>({text:unit.text,speaker:unit.kind==='narration'?'Narrator':'Guard',voice:unit.kind==='narration'?'n':'g',style:''}))},transcript,planning.input.config)});
+  await until(()=>!h.$('latest').disabled && h.$('status').textContent.startsWith('Ready:'));
+  const saved=[...h.store].find(([key])=>key.startsWith('plan:'))[1];
+  assert.equal(saved.soundCues,true);
+  assert.deepEqual(saved.attribution.segments.map(segment=>[segment.text,segment.sfx?.map(cue=>cue.query),segment.ambience?.map(bed=>bed.query)]),[
+    ['Rain drummed on the roof.',undefined,['rain']],['The page snapped under her thumb.',['page turn'],undefined],['"Wait,"',undefined,undefined],['the guard said.',undefined,undefined]
+  ]);
+  assert.equal(h.requests.filter(request=>request.action==='sfx').length,1);
+ }finally{await h.close();}
+});
+
 test('Choir chat plays Freesound preview audio at the cue, preserves speech, caches it across reload and honors the SFX toggle',async()=>{
  const h=await harness();try{
   assert.equal(h.$('enableSfx').closest('label').hidden,false);await configureFoley(h);h.message.content='She listened. The page snapped under her thumb.';
   await h.plan();await h.play();assert.equal(await playedFoley(h),1);assert.equal(h.requests.filter(request=>request.action==='freesound').length,1);assert.equal(h.state.previewFetches.length,1);
   assert.equal(h.requests.filter(request=>request.action==='sfx').length,1);assert.equal(h.requests.find(request=>request.action==='sfx').input.segments.map(segment=>segment.text).join(' '),h.message.content);
+  assert.equal(h.requests.find(request=>request.action==='sfx').input.sounds,true);
   assert.equal(h.synthesis.map(request=>request.text).join(' '),h.message.content);assert.ok(h.synthesis.every(request=>!request.text.includes('[SFX:')));
   const sfxIndex=(await Promise.all(h.audioBlobs.map(blob=>blob.text()))).indexOf('FREESOUND_PREVIEW');
   assert.ok(Math.abs(h.audios[sfxIndex].volume/h.audios[0].volume-0.45)<0.001);assert.equal(h.$('sfxStatus').hidden,true);

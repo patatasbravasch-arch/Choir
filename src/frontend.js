@@ -3,7 +3,7 @@ import { createSetupWizard, saveSetupSettings, ONBOARDING_KEY } from './setup.js
 import { ABYSSAL_THEME_CSS } from './abyssal-theme.js';
 import { hostUuid, cardAliases, sha256Hex, GEMINI_VOICES, OPENAI_VOICES, additionalVoices, apiErrorMessage, MAX_SPEECH_CHARS, MAX_CHANNEL_VOLUME, speechProviderFamily, speechRequestLimits, normalizeName, normalizeVoiceCatalogue, characterCardRoles, validateCardRoles, reconcileCardCast, unisonSpeakers, speechSourceUnits, mixUnisonAudio, speechDownloadWav, transcriptFromMessage, readableText, readAlongIndex, locatePassages, spokenLength, validateCastConfig, validatePlan, npcCastActor, parsePlanJson, speechBatches, groupedSpeechBatches, audioBytes, fastClassifyPlan, resolvePlannerMode, attributionPlan, restoreAttribution, passageKey, mixerVolume, loudnessGain, castExport, castImport, applySoundCues, cueOffset, sfxCueOffset, transcriptLines, withoutLines } from './core.js';
 import { normalizeSpeedSliderMax, normalizePlaybackRate, normalizeVoiceGap, speakerPlaybackRate, effectivePlaybackRate, browserPlaybackRate, PLAYBACK_RATE_LIMITS, VOICE_GAP_LIMITS } from './core.js';
-import { escapePattern, soundQueryFallbacks, speechLookaheadEnd, backendRequestKind, LIMITED_SPEECH_PEAK, softClipCurve, spaceSoundEffects, readInjectedPlan, injectedCastRows, injectedSoundCues, injectedSkipLines } from './core.js';
+import { escapePattern, soundQueryFallbacks, speechLookaheadEnd, backendRequestKind, LIMITED_SPEECH_PEAK, softClipCurve, spaceSoundEffects, readInjectedPlan, injectedCastRows, injectedSoundCues, soundSourceSegments, moveSoundCues, injectedSkipLines } from './core.js';
 import { createPlayedAudioCapture, playedAudioFilename, createWavArchive } from './played-audio.js';
 import { characterDeliveryMode, voiceDelivery, normalizeActingIntensity, ACTING_INTENSITY_LEVELS, normalizeMixerColumns, normalizeMixerVolumeLimits } from './delivery.js';
 import { createDrawerNavigation, DRAWER_UI_CSS } from './drawer-ui.js';
@@ -3444,6 +3444,8 @@ export async function setup(ctx) {
         transcript=replacePersonaMacro(transcript,name);context=replacePersonaMacro(context,name);
         snapshot=personaFallbackCast(snapshot,name);
       }
+      // Sound choices need only the reply's words: they run while the speakers are cast.
+      const sounds=startSoundCues(transcript,ctrl,token,written);
       // With every quote covered by the block, no planner (LLM or Jev) is asked.
       const writtenRows=written?injectedCastRows(transcript,written):null;
       let fastPlan = null;
@@ -3528,7 +3530,7 @@ export async function setup(ctx) {
       // Validate the complete original reply before audio or cast persistence.
       const validated=validatePlan({segments:combined},transcript,snapshot);
       plan={...validated,warning:jevFailure,...(guessed?{guessed}:{})};planSource={messageId,content,transcript,chatId:targetChat,soundCues:false,soundCueWarning:''};
-      const cued=await cuePlannedSegments(plan.segments,ctrl,token,written);
+      const cued=await sounds.place(plan.segments);
       if(token!==revision || ctrl.signal.aborted)return;
       plan.segments=cued.segments;planSource.soundCues=cued.checked;planSource.soundCueWarning=cued.warning || '';
       rememberPlanCast(validated);
@@ -3955,23 +3957,32 @@ export async function setup(ctx) {
   const missingFoleyKey=snapshot=>soundsEnabled(snapshot) && !freesoundKey(snapshot)?'Sound effects and ambience need a Freesound API key in Playback → Soundscape. Speech continues.':'';
   async function chooseSoundCues(segments,signal,onStage=status,currentMusic,written=null){
     onStage('Choosing sound effects…');
-    const result=await rpc('sfx',{segments:segments.map(({speaker,text})=>({speaker,text})),connectionId:config.planner,music:config.enableMusic===true,...(currentMusic?{currentMusic}:{}),...(written?{injectedCues:injectedSoundCues(segments,written)}:{})},signal,60000,
+    // Without a Freesound key only music can play, so only music is asked for.
+    const result=await rpc('sfx',{segments:segments.map(({speaker,text})=>({speaker,text})),connectionId:config.planner,music:config.enableMusic===true,sounds:Boolean(freesoundKey(config)),...(currentMusic?{currentMusic}:{}),...(written?{injectedCues:injectedSoundCues(segments,written)}:{})},signal,60000,
       progress=>onStage(`Choosing sound effects: ${progress.stage}${progress.model?` · ${progress.model}`:''}`));
     // Music alone needs no Freesound key; Freesound sounds without one would only fail later.
     return freesoundKey(config)?result:{...result,cues:[],ambience:[]};
   }
   // The music playing at the end of earlier text, so the next sound request keeps it unless the scene changes.
   const lastMusic=entries=>{const entry=(entries || []).filter(entry=>!entry.stop).at(-1);return entry && {title:'',feels:entry.feels};};
-  // Sound effects are optional: a failed choice never blocks speech.
-  async function cuePlannedSegments(segments,ctrl,token,written=null){
-    if(!soundCuesWanted(config))return {segments,checked:false};
-    const currentMusic=continuousMusic() && beds.music && {title:beds.music.title || '',feels:beds.music.feels};
-    try{return {segments:applySoundCues(segments,await chooseSoundCues(segments,ctrl.signal,status,currentMusic,written)),checked:true};}
-    catch(error){
-      if(ctrl.signal.aborted || token!==revision)throw error;
-      const warning=`SFX skipped: ${error.message}. Speech continues. Use Plan latest to retry sound-effect choices.`;
-      showFoleyStatus(warning);return {segments,checked:false,warning};
-    }
+  // Sound effects are optional: a failed choice never blocks speech. They are chosen on the
+  // reply's own pieces while the speakers are cast; place() then moves the cues onto the plan.
+  function startSoundCues(transcript,ctrl,token,written=null){
+    if(!soundCuesWanted(config))return {place:async segments=>({segments,checked:false})};
+    const source=soundSourceSegments(transcript),currentMusic=continuousMusic() && beds.music && {title:beds.music.title || '',feels:beds.music.feels};
+    // Planning progress keeps the status line; sound progress shows once only the sounds are left.
+    let shown=false,settled=false;
+    const work=chooseSoundCues(source,ctrl.signal,stage=>{if(shown)status(stage);},currentMusic,written).then(result=>({result}),error=>({error})).finally(()=>{settled=true;});
+    return {place:async segments=>{
+      if(!settled){shown=true;status('Choosing sound effects…');}
+      const {result,error}=await work;
+      if(error){
+        if(ctrl.signal.aborted || token!==revision)throw error;
+        const warning=`SFX skipped: ${error.message}. Speech continues. Use Plan latest to retry sound-effect choices.`;
+        showFoleyStatus(warning);return {segments,checked:false,warning};
+      }
+      return {segments:applySoundCues(segments,moveSoundCues(result,source,segments,transcript)),checked:true};
+    }};
   }
   const foleyWarning=warnings=>warnings?.length?` SFX skipped: ${warnings.join('; ')}.`:'';
   function showFoleyStatus(message='',error=true){

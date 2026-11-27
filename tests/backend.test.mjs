@@ -1005,6 +1005,16 @@ test('enabled music adds incompetech feels and genres to the sound request',asyn
   assert.match(request.messages[0].content,/Music "Crypto" \(Dark\) is already playing/);
 });
 
+test('without a Freesound key the sound request asks for music alone, or makes no call',async()=>{
+  const requests=[];const h=await harness(async input=>{requests.push(input);return {content:'{"cues":[],"ambience":[],"music":[{"segment":0,"trigger":"Night fell","feels":["Dark"]}]}'};},null,'openai');
+  h.send('sfx',{segments:[{speaker:'Narrator',text:'Night fell.'}],connectionId:'llm-a',music:true,sounds:false});
+  assert.deepEqual([...(await h.result()).message.result.music].map(entry=>entry.trigger),['Night fell']);
+  assert.match(requests[0].messages[0].content,/You choose the background music/);assert.doesNotMatch(requests[0].messages[0].content,/Foley|Freesound/);
+  const none=await harness(()=>{throw Error('Should not call the LLM');});
+  none.send('sfx',{segments:[{speaker:'Narrator',text:'Night fell.'}],connectionId:'llm-a',sounds:false});
+  assert.deepEqual(JSON.parse(JSON.stringify((await none.result()).message.result)),{cues:[],ambience:[],music:[]});
+});
+
 const pieces=[
   {title:'Carefree',filename:'Carefree.mp3',length:'00:03:22',feel:'Bouncy, Humorous',genre:'15',instruments:'Piano',description:'Is nice? Is nice.'},
   {title:'Ossuary 6 - Air',filename:'Ossuary 6 - Air.mp3',length:'00:04:00',feel:'Dark, Eerie',genre:'10',instruments:'Synths',description:'Dark drones.'},
@@ -1326,10 +1336,11 @@ test('sounds written with the reply need no sound-choice call unless music is wa
   const result=(await h.result()).message.result;assert.equal(calls,0);assert.deepEqual(JSON.parse(JSON.stringify(result.cues.map(cue=>cue.query))),['door slam']);
   const music=await harness(async()=>{calls++;return {content:'{"cues":[],"ambience":[],"music":[]}'};});
   music.send('sfx',{segments,music:true,injectedCues:{cues:[],ambience:[]}});await music.result();assert.equal(calls,1);
-  // With music on, the written sounds are kept and the planner is asked for music only.
-  let asked;const both=await harness(async input=>{calls++;asked=input.messages.at(-1).content;return {content:'{"cues":[{"segment":0,"trigger":"behind her","query":"wind"}],"ambience":[],"music":[]}'};});
+  // With music on, the written sounds are kept and the planner gets the music-only prompt, without the effect rules.
+  let asked;const both=await harness(async input=>{calls++;asked=input.messages;return {content:'{"cues":[{"segment":0,"trigger":"behind her","query":"wind"}],"ambience":[],"music":[]}'};});
   both.send('sfx',{segments,music:true,injectedCues:{cues:[{segment:0,trigger:'The door slammed',query:'door slam'}],ambience:[]}});
-  const kept=(await both.result()).message.result;assert.equal(calls,2);assert.match(asked,/Choose only music/);
+  const kept=(await both.result()).message.result;assert.equal(calls,2);
+  assert.equal(asked.length,2);assert.match(asked[0].content,/You choose the background music/);assert.doesNotMatch(asked[0].content,/Foley|Freesound/);
   assert.deepEqual(JSON.parse(JSON.stringify(kept.cues.map(cue=>cue.query))),['door slam']);
 });
 
