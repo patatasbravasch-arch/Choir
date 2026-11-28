@@ -104,7 +104,7 @@ const INTENSITY_WORDS={'-2':'barely there, very understated','-1':'understated, 
 const FISH_INTENSITY_WORDS={'-2':'very subtle','-1':'subtle','1':'expressive','2':'intense'};
 // Fish S1 markers have no degree; dialling down drops the loudest ones instead.
 const S1_STRONG=new Set(['shouting','screaming','hysterical','crying loudly','sobbing','laughing','angry']);
-export function voiceDelivery({segment, actor, narrator = false, family, connection = {}, supported = {}, styleParam, useStyle = true, intensity = 0}) {
+export function voiceDelivery({segment, actor, narrator = false, family, connection = {}, supported = {}, styleParam, useStyle = true, intensity = 0, defaultAccent = ''}) {
   const mode = characterDeliveryMode(actor, narrator);
   const modernGemini = family==='gemini' && /(?:^|\/)gemini-3\.8-flash(?:-lite)?-tts(?:$|[-:])/i.test(connection.model || '');
   const s1=family==='fish_audio' && /(?:^|\/)s1$/.test(connection.model || '');
@@ -129,13 +129,19 @@ export function voiceDelivery({segment, actor, narrator = false, family, connect
   const acting=fishS2?cues.join('. '):family==='gemini'?conciseDeliveryStyle(scaled):deliveryText(scaled);
   const parameters = {};
   const supports = key => supported[key] && (!supported[key].models || supported[key].models.includes(connection.model));
-  if (actor?.accent && supports('accent')) {
+  const explicitAccent = String(actor?.accent || '').trim();
+  // A personal default must not contradict an accent already directed by the
+  // character or the planned turn. Never infer accents from the spoken text.
+  const directedAccent = /\b(?:accent|dialect)\b/i.test([actor?.style, actor?.pronunciation, segment.style].filter(Boolean).join('. '));
+  const accent = explicitAccent || (!directedAccent && typeof defaultAccent === 'string' ? defaultAccent.trim() : '');
+  if (accent && supports('accent')) {
     const allowed = supported.accent.enum || supported.accent.options;
-    if (Array.isArray(allowed) && !allowed.some(value => (value.id ?? value) === actor.accent)) throw new Error(`Accent ${actor.accent} is not supported by ${connection.name || 'this connection'}.`);
-    parameters.accent = actor.accent;
+    const accepted = !Array.isArray(allowed) || allowed.some(value => (value.id ?? value) === accent);
+    if (!accepted && explicitAccent) throw new Error(`Accent ${accent} is not supported by ${connection.name || 'this connection'}.`);
+    if (accepted) parameters.accent = accent;
   }
   const ignoreStyle = !['gemini','fish_audio'].includes(family) && styleParam === 'none';
-  const instructions = [ignoreStyle ? '' : acting, actor?.pronunciation, actor?.accent && !supports('accent') ? `Accent: ${actor.accent}` : ''].filter(Boolean).join('. ');
+  const instructions = [ignoreStyle ? '' : acting, actor?.pronunciation, accent && !parameters.accent ? `Accent: ${accent}` : ''].filter(Boolean).join('. ');
   const openRouter = connection.provider === 'openrouter_tts';
   let parameter;
   if (family === 'gemini') parameter = modernGemini || !openRouter && supports('speech_style') ? 'speech_style' : !openRouter && supports('instructions') ? 'instructions' : undefined;
@@ -152,7 +158,7 @@ export function voiceDelivery({segment, actor, narrator = false, family, connect
     return event ? fishS2 ? `[${event==='short pause'?'break':event==='long pause'?'long-break':event}]` : '' : tag;
   });
   if (family === 'fish_audio' && (!parameter || !s1) && instructions) {
-    const prefix = s1 ? fishS1Cues(acting).filter(cue=>level>=0 || !S1_STRONG.has(cue)).slice(0,level<=-2?1:3).map(cue=>`(${cue})`).join('') : [...cues,...[actor?.pronunciation,actor?.accent && !supports('accent')?`Accent: ${actor.accent}`:''].filter(Boolean).map(deliveryText)].map(cue=>`[${cue}]`).join('');
+    const prefix = s1 ? fishS1Cues(acting).filter(cue=>level>=0 || !S1_STRONG.has(cue)).slice(0,level<=-2?1:3).map(cue=>`(${cue})`).join('') : [...cues,...[actor?.pronunciation,accent && !parameters.accent?`Accent: ${accent}`:''].filter(Boolean).map(deliveryText)].map(cue=>`[${cue}]`).join('');
     text = prefix ? `${prefix} ${text}` : text;
   }
   // Older Google relays accept the direction as a natural-language prompt.

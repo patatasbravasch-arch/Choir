@@ -1047,11 +1047,15 @@ const SPOKEN_CHARS_PER_SECOND=15;
 // Prefetch counts clips, but clips differ a lot in length: after several short
 // lines, a long clip requested only one clip ahead cannot be ready in time.
 // horizonSeconds also requests every clip needed within that much estimated
-// playback, so long clips start generating while short ones play.
+// playback, so long clips start generating while short ones play. The horizon
+// starts where the clip at start ends: nothing measures again while one clip
+// plays, so counting a minute-long clip would leave the lines after it
+// unrequested until it ended, and the next one would be heard only after its
+// synthesis.
 function speechLookaheadEnd(segments,start,prefetch,{excluded=()=>false,cached=()=>false,horizonSeconds=0}={}) {
   if(!(prefetch>0))return start;
   const seconds=segment=>segment && !segment.kind && !excluded(segment)?String(segment.text || '').length/SPOKEN_CHARS_PER_SECOND:0;
-  let remaining=prefetch,end=start,ahead=seconds(segments[start]);
+  let remaining=prefetch,end=start,ahead=0;
   for(let index=start+1;index<segments.length;index++){
     const segment=segments[index];
     if(!segment.kind && !excluded(segment) && !cached(segment,index)){
@@ -1975,7 +1979,11 @@ const musicTerms = (list, allowed, max) => {
 // Gestures and looks make no sound a listener could recognize ("hands in pockets",
 // "nod", "glance"); a model sometimes still asks for them.
 const SILENT_SOUND=/\b(?:hands?\s+(?:in(?:to)?\s+)?(?:\w+\s+)?pockets?|nods?|nodding|shrugs?|shrugging|smiles?|smiling|grins?|grinning|smirks?|glances?|glancing|stares?|staring|gazes?|gazing|looks?|looking|winks?|blinks?|frowns?|pouts?|thinks?|thinking|eye\s*rolls?|rolls?\s+(?:her|his|their)?\s*eyes)\b/i;
-const silentSoundQuery=query=>SILENT_SOUND.test(String(query || ''));
+// Breaths, sighs, laughs and other voice sounds are the voice actors' to perform: an effect of
+// "sharp intake of breath" would play the sound twice. Words also used for things (an engine hum,
+// a floor groan, crowd chatter, a bird's cry) are left out, so those effects still play.
+const VOCAL_SOUND=/\b(?:breath(?:e|es|ing|s)?|inhales?|inhaling|exhales?|exhaling|gasp(?:s|ing)?|sigh(?:s|ing)?|laugh(?:s|ing|ter)?|giggl(?:e|es|ing)|chuckl(?:e|es|ing)|snicker(?:s|ing)?|scream(?:s|ing)?|shout(?:s|ing)?|yell(?:s|ing)?|sob(?:s|bing)?|whimper(?:s|ing)?|whisper(?:s|ing)?|cough(?:s|ing)?|sneez(?:e|es|ing)|yawn(?:s|ing)?|speech|voices?|talking)\b/i;
+const skippedEffectQuery=query=>SILENT_SOUND.test(String(query || '')) || VOCAL_SOUND.test(String(query || ''));
 
 function segmentSoundCues(value, text, kind='sfx') {
   const cues = (Array.isArray(value) ? value : value ? [value] : []).flatMap(cue => {
@@ -1986,7 +1994,7 @@ function segmentSoundCues(value, text, kind='sfx') {
       if (!sound.feels.length && !sound.genres.length && !sound.keywords.length) return [];
     } else if (!stop) {
       const query = typeof cue?.query === 'string' ? cue.query.trim().replace(/\s+/g, ' ') : '';
-      if (!query || kind === 'sfx' && silentSoundQuery(query)) return [];
+      if (!query || kind === 'sfx' && skippedEffectQuery(query)) return [];
       sound = {query};
     }
     const trigger = typeof cue.trigger === 'string' ? cue.trigger.trim() : '';
@@ -2257,7 +2265,7 @@ function injectedSoundCues(segments, plan) {
     return entries.flatMap(entry=>{
       const key=String(entry.trigger || '').toLowerCase().replace(/\s+/g,' ').trim(),from=(used.get(key) ?? -1)+1;
       const segment=segments.findIndex((item,index)=>index>=from && cueOffset(String(item.text || ''),entry.trigger)>=0);
-      if(segment<0 || entries===plan.sfx && silentSoundQuery(entry.query))return [];
+      if(segment<0 || entries===plan.sfx && skippedEffectQuery(entry.query))return [];
       used.set(key,segment);
       return [{segment,trigger:entry.trigger,query:entry.query}];
     });
@@ -3489,11 +3497,14 @@ spindle.onFrontendMessage((message, userId, frontendSessionId) => {
       const filter = typeof input.filter === 'string' && input.filter.trim() ? input.filter.trim() : 'duration:[0.1 TO 2.5]';
       const url = `https://freesound.org/apiv2/search/?query=${encodeURIComponent(query)}&filter=${encodeURIComponent(filter)}&fields=id,name,duration,previews,tags&sort=score&page_size=15`;
       const resData = await getJson(url, {'Accept':'application/json','Authorization':`Token ${apiKey}`}, controller.signal, 'Freesound');
+      // Freesound sends previews at about 80 KB/s, so a two-minute bed in high quality takes over
+      // 20 s to arrive. Ambience plays quietly under speech; its low-quality preview is a third the size.
+      const previews = input.kind === 'ambience' ? ['preview-lq-mp3', 'preview-hq-mp3'] : ['preview-hq-mp3', 'preview-lq-mp3'];
       const results = (Array.isArray(resData?.results) ? resData.results : []).map(r => ({
         id: r.id,
         name: r.name,
         duration: r.duration,
-        previewUrl: r.previews?.['preview-hq-mp3'] || r.previews?.['preview-lq-mp3'] || Object.values(r.previews || {})[0] || null,
+        previewUrl: previews.map(name => r.previews?.[name]).find(Boolean) || Object.values(r.previews || {})[0] || null,
         tags: Array.isArray(r.tags) ? r.tags.slice(0, 8) : []
       })).filter(r => r.previewUrl && !(input.kind === 'ambience' && musicalSound(r, query))).slice(0, 8);
       if (results.length > 1 && typeof input.moment === 'string' && input.moment.trim()) {

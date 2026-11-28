@@ -344,6 +344,7 @@ export async function setup(ctx) {
       <label hidden>Voice connections<select data-et="connectionMode"><option value="several">Several TTS · per character</option><option value="one">One TTS · whole cast</option></select></label>
       <label>Lumiverse connection<select data-et="connection"></select></label>
       <label>Style handling<select data-et="styleParam"><option value="">Automatic</option><option value="none">Ignore style</option><option value="instructions">instructions (OpenAI)</option><option value="instruct">instruct</option><option value="prompt">prompt</option></select></label>
+      <label>Default accent<input data-et="defaultAccent" maxlength="300" placeholder="e.g. General American English" aria-label="Default accent" aria-describedby="choir-default-accent-hint"><small id="choir-default-accent-hint">Used by every character without an accent of its own, unless its style already names one. Leave empty for none.</small></label>
       <label data-et="fishVoiceSourceWrap" hidden>Voices the planner picks from<select data-et="fishVoiceSource"><option value="community">Fish community library</option><option value="own">My Fish voices</option><option value="both">Both</option></select></label>
     </div>
     <h4 class="et-subhead">Planner</h4>
@@ -761,7 +762,7 @@ export async function setup(ctx) {
   const paragraphPrefetchControllers=new Set();
   // Set while a chat's settings load: the editors are empty or stale until then, so nothing may be saved.
   let chatLoading=false;
-  const defaults = () => ({planner:'',connection:'',decisionConnection:'',styleParam:'',apiBase:'/api/v1',chunk:1800,batchSpeech:false,concurrency:1,plannerTokens:8192,
+  const defaults = () => ({planner:'',connection:'',decisionConnection:'',styleParam:'',defaultAccent:'',apiBase:'/api/v1',chunk:1800,batchSpeech:false,concurrency:1,plannerTokens:8192,
     prefetch:1,normalizeLoudness:true,skipMeta:true,allowLlmFallback:false,injectPlan:'off',sectionButtons:false,paranoidMode:false,connectionMode:'several',enableMixer:false,singleVoices:{},
     extraVoices:'',ignoredTags:'',useStyle:true,auto:false,autoPlan:false,showAutoPlanAction:false,muteNarrator:false,enableSfx:true,enableAmbience:true,enableMusic:false,loopMusic:false,freesoundApiKey:'',npcPolicy:{mode:'llm',route:'',voice:'',voices:[]},fishVoiceSource:'community',plannerMode:'llm',useFastClassifier:false,useJev:false,jevApiKey:'',jevEndpoint:'https://api.typesafe.ai/v1',planBatchChars:3600,planBatchUnits:24,retention:'forever',readAlong:'off',followNarration:false,actingIntensity:0,casts:{},fixed:[
       {speaker:'Narrator',voice:'Charon',style:'Clear, measured narration'},
@@ -1079,7 +1080,7 @@ export async function setup(ctx) {
     for(const layer of [...Object.values(beds),...fadingBeds])if(layer)bedVolume(layer);
   }
   // Ambience and music each loop one bed under speech; a replaced bed fades out while the next fades in.
-  const BED_LEVEL={ambience:0.25,music:0.2},BED_NAME={ambience:'Ambience',music:'Music'},AMBIENCE_FADE_MS=1500,AMBIENCE_FILTER='duration:[10 TO 120]',fadingBeds=new Set(),beds={ambience:null,music:null};
+  const BED_LEVEL={ambience:0.25,music:0.2},BED_NAME={ambience:'Ambience',music:'Music'},AMBIENCE_FADE_MS=1500,AMBIENCE_FILTER='duration:[10 TO 120]',AMBIENCE_SHORT_FILTER='duration:[10 TO 60]',fadingBeds=new Set(),beds={ambience:null,music:null};
   const bedVolume=layer=>{if(layer.audio){const volume=effectVolume(layer.kind)*BED_LEVEL[layer.kind]*layer.level;if(layer.gain)layer.gain.gain.value=volume;else layer.audio.volume=volume;syncPlayedAudio();}};
   const bedEnabled=kind=>kind==='music'?config?.enableMusic===true:config?.enableAmbience!==false;
   const continuousMusic=()=>config?.enableMusic===true && config?.loopMusic===true;
@@ -1479,7 +1480,7 @@ export async function setup(ctx) {
   const settingsKey = id => `chat:${id}`;
   const GLOBAL_SETTINGS_KEY='settings:global';
   const CAPTURED_DEFAULTS_KEY='settings:captured-defaults';
-  const preferenceFields=['planner','decisionConnection','connection','connectionMode','enableMixer','styleParam','apiBase','chunk','batchSpeech','plannerTokens','retention','concurrency','prefetch','normalizeLoudness','skipMeta','allowLlmFallback','injectPlan','sectionButtons','paranoidMode','extraVoices','extraVoiceRoutes','useStyle','auto','autoPlan','showAutoPlanAction','ignoredTags','fishVoiceSource','plannerMode','useFastClassifier','useJev','jevEndpoint','enableSfx','enableAmbience','enableMusic','loopMusic','freesoundApiKey','readAlong','followNarration','actingIntensity'];
+  const preferenceFields=['planner','decisionConnection','connection','connectionMode','enableMixer','styleParam','defaultAccent','apiBase','chunk','batchSpeech','plannerTokens','retention','concurrency','prefetch','normalizeLoudness','skipMeta','allowLlmFallback','injectPlan','sectionButtons','paranoidMode','extraVoices','extraVoiceRoutes','useStyle','auto','autoPlan','showAutoPlanAction','ignoredTags','fishVoiceSource','plannerMode','useFastClassifier','useJev','jevEndpoint','enableSfx','enableAmbience','enableMusic','loopMusic','freesoundApiKey','readAlong','followNarration','actingIntensity'];
   const defaultVoiceFields=['voice','route','gender','style','accent','deliveryMode','excluded'];
   let capturedDefaults=null,defaultOperation=false,defaultsRevision=0;
   let closeDefaultEditor;
@@ -2571,7 +2572,7 @@ export async function setup(ctx) {
     pronunciation.addEventListener('input',promoteNameMapping);pronunciation.addEventListener('change',promoteNameMapping);
     sayAs.addEventListener('input',updatePronunciationHint);sayAsName.addEventListener('change',updatePronunciationHint);
     for(const node of [name,aliases])node.addEventListener('input',()=>{refreshPronunciationTargets();updatePronunciationHint();});updatePronunciationHint();
-    const accent=document.createElement('input');accent.value=actor.accent || '';accent.maxLength=300;accent.placeholder='e.g. Irish, light Dublin accent';
+    const accent=document.createElement('input');accent.value=actor.accent || '';accent.maxLength=300;accent.placeholder=config.defaultAccent?`Default: ${config.defaultAccent}`:'e.g. Irish, light Dublin accent';
     const deliveryMode=document.createElement('select');deliveryMode.dataset.choirDeliveryMode='';option(deliveryMode,'auto','Automatic acting');option(deliveryMode,'base','Base style only');option(deliveryMode,'off','No tone directions');deliveryMode.value=characterDeliveryMode(actor,normalizeName(actor.speaker)==='narrator');
     deliveryMode.title='Base style only ignores planner emotions. Accents and pronunciation remain active in every mode. Narrator defaults to steady narration.';
     const excluded=document.createElement('input');excluded.type='checkbox';excluded.checked=Boolean(actor.excluded);
@@ -2710,7 +2711,7 @@ export async function setup(ctx) {
       singleVoices:config.connectionMode==='one'?{...config.singleVoices,[scope(config)]:Object.fromEntries([...castRows,...npcRows].filter(v=>v.row.isConnected || v.row.parentElement).map(v=>v.voiceChoice()))}:config.singleVoices,
       casts:{...config.casts,[scope(config)]:npcRows.filter(v=>root.contains(v.row)).map(v=>v.read())},
       planner:$('planner').value,connection:$('connection').value,decisionConnection:$('decisionConnection')?$('decisionConnection').value:(config.decisionConnection||''),
-      styleParam:$('styleParam').value,apiBase:$('apiBase').value.trim(),chunk:Number($('chunk').value),
+      styleParam:$('styleParam').value,defaultAccent:$('defaultAccent').value.trim().slice(0,300),apiBase:$('apiBase').value.trim(),chunk:Number($('chunk').value),
       plannerTokens:Number($('plannerTokens').value),retention:$('retention').value,batchSpeech:$('batchSpeech').checked,concurrency:Number($('concurrency').value),
       prefetch:Number($('prefetch').value),normalizeLoudness:$('normalizeLoudness').checked,skipMeta:$('skipMeta').checked,allowLlmFallback:$('allowLlmFallback').checked,injectPlan:$('injectPlan').value,sectionButtons:$('sectionButtons').checked,enableMixer:Boolean($('enableMixer')?.checked),
       extraVoices:$('extraVoices').value,ignoredTags:$('ignoredTags').value,useStyle:$('useStyle').checked,auto:$('auto').checked,muteNarrator:Boolean(config.muteNarrator),enableSfx:$('enableSfx')?Boolean($('enableSfx').checked):(config.enableSfx!==false),enableAmbience:$('enableAmbience').checked,enableMusic:$('enableMusic').checked,loopMusic:$('loopMusic').checked,readAlong:$('readAlong').value,followNarration:$('followNarration').checked,actingIntensity:normalizeActingIntensity($('actingIntensity').value),freesoundApiKey:$('freesoundApiKey')?$('freesoundApiKey').value.trim():(config.freesoundApiKey||''),fishVoiceSource:$('fishVoiceSource').value,plannerMode:$('plannerMode')?$('plannerMode').value:resolvePlannerMode(config),useFastClassifier:$('plannerMode')?$('plannerMode').value==='heuristic':Boolean(config.useFastClassifier),useJev:$('plannerMode')?$('plannerMode').value==='jev':Boolean(config.useJev),jevApiKey:$('jevKey')?$('jevKey').value.trim():(config.jevApiKey||''),jevEndpoint:$('jevEndpoint')?$('jevEndpoint').value.trim():(config.jevEndpoint||'')},activeCharacterCard || {});
@@ -2837,7 +2838,7 @@ export async function setup(ctx) {
     }
   }
   function setFields() {
-    for(const name of ['planner','connection','decisionConnection','fishVoiceSource','styleParam','apiBase','chunk','plannerTokens','extraVoices','ignoredTags','retention'])if($(name))$(name).value=config[name] || '';
+    for(const name of ['planner','connection','decisionConnection','fishVoiceSource','styleParam','defaultAccent','apiBase','chunk','plannerTokens','extraVoices','ignoredTags','retention'])if($(name))$(name).value=config[name] || '';
     $('connectionMode').value=config.connectionMode;
     $('useStyle').checked=config.useStyle;$('auto').checked=config.auto;
     $('showAutoPlanAction').checked=Boolean(config.showAutoPlanAction);
@@ -2867,7 +2868,7 @@ export async function setup(ctx) {
     if(!value)void refreshMessageDownloads();
     if(!value){scheduleAutoReplies();clearReadAlong();}
     for (const name of ['save','latest','load','testPlanner','add','reset','connection','connectionMode','apply'])if($(name))$(name).disabled=value;
-    for (const name of ['planner','plannerMode','decisionConnection','fishVoiceSource','jevKey','jevEndpoint','styleParam','apiBase','chunk','plannerTokens','extraVoices','useStyle','useFastClassifier','planJson','retention','allowLlmFallback','prefetch','normalizeLoudness','skipMeta','sectionButtons','enableSfx','enableAmbience','enableMusic','loopMusic','freesoundApiKey','testTts','importCast'])if($(name))$(name).disabled=value;
+    for (const name of ['planner','plannerMode','decisionConnection','fishVoiceSource','jevKey','jevEndpoint','styleParam','defaultAccent','apiBase','chunk','plannerTokens','extraVoices','useStyle','useFastClassifier','planJson','retention','allowLlmFallback','prefetch','normalizeLoudness','skipMeta','sectionButtons','enableSfx','enableAmbience','enableMusic','loopMusic','freesoundApiKey','testTts','importCast'])if($(name))$(name).disabled=value;
     updateTransport();
     $('batchSpeech').disabled=value;if($('concurrency'))$('concurrency').disabled=value;
     for(const node of [...root.querySelectorAll('.et-cast-row input,.et-cast-row select,.et-cast-row button'),...$('npcPolicyRoot').querySelectorAll('input,select')])node.disabled=value;
@@ -3813,7 +3814,7 @@ export async function setup(ctx) {
     const family=detectProvider(route);
     const legacyMapping=actor && namePronunciation({speaker:actor.speaker,sayAsName:actor.sayAsName,pronunciation:actor.pronunciation});
     const spoken={...segment,text:respellNames(segment.text,pronunciationActors(snapshot))};
-    const delivery=voiceDelivery({segment:spoken,actor:legacyMapping?{...actor,pronunciation:''}:actor,narrator:normalizeName(segment.speaker)==='narrator',family,connection,supported,styleParam:snapshot.styleParam,useStyle:snapshot.useStyle!==false,intensity:snapshot.actingIntensity});
+    const delivery=voiceDelivery({segment:spoken,actor:legacyMapping?{...actor,pronunciation:''}:actor,narrator:normalizeName(segment.speaker)==='narrator',family,connection,supported,styleParam:snapshot.styleParam,useStyle:snapshot.useStyle!==false,defaultAccent:snapshot.defaultAccent,intensity:snapshot.actingIntensity});
     return {segment:{...spoken,route,style:delivery.style},text:delivery.text,connection,parameters:delivery.parameters};
   }
   function unisonLevels(segment){return speechMembers(segment).map(member=>[member.speaker,mixerVolume(1,member.speaker,mixerState.channels),speakerExcluded(member.speaker)]);}
@@ -5065,9 +5066,12 @@ export async function setup(ctx) {
     if(!apiKey)throw new Error('Configure a Freesound API key in Playback → Soundscape');
     let previewUrl;
     // Freesound requires every search word to match: retry shorter, but never with one generic word.
-    for(const words of soundQueryFallbacks(query)){
+    // A bed loops, so a file of up to a minute serves as well as a longer one and downloads in a
+    // fraction of the time; the bed's full range is searched only when nothing that short exists.
+    const ranges=seg.kind==='ambience' && filter===AMBIENCE_FILTER?[AMBIENCE_SHORT_FILTER,filter]:[filter];
+    for(const [words,range] of ranges.flatMap(range=>soundQueryFallbacks(query).map(words=>[words,range]))){
       if(previewUrl)break;
-      const result=await rpc('freesound',{query:words,filter,apiKey,kind:seg.kind,moment:seg.moment,
+      const result=await rpc('freesound',{query:words,filter:range,apiKey,kind:seg.kind,moment:seg.moment,
         decisionConnection:snapshot.decisionConnection,jevApiKey:snapshot.jevApiKey,jevEndpoint:snapshot.jevEndpoint},signal,10000);
       signal.throwIfAborted();
       previewUrl=result?.results?.find(sound=>sound.previewUrl)?.previewUrl;

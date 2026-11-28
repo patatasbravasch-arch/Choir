@@ -63,6 +63,7 @@ New to Fish Audio or Freesound? See the [step-by-step setup guides](docs/setup-g
 | You want to… | Look in |
 |---|---|
 | Change a character's voice, accent or base style | **Cast** → Edit |
+| Give everyone the same accent | **Settings → Connections → Default accent** |
 | Turn acting down or up, highlight spoken text | **Playback → Playback / Reading** |
 | Switch sound effects, ambience or music on | **Playback → Soundscape** |
 | Choose the planner, or plan inside the reply | **Settings → Planner** |

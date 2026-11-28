@@ -1189,11 +1189,14 @@ spindle.onFrontendMessage((message, userId, frontendSessionId) => {
       const filter = typeof input.filter === 'string' && input.filter.trim() ? input.filter.trim() : 'duration:[0.1 TO 2.5]';
       const url = `https://freesound.org/apiv2/search/?query=${encodeURIComponent(query)}&filter=${encodeURIComponent(filter)}&fields=id,name,duration,previews,tags&sort=score&page_size=15`;
       const resData = await getJson(url, {'Accept':'application/json','Authorization':`Token ${apiKey}`}, controller.signal, 'Freesound');
+      // Freesound sends previews at about 80 KB/s, so a two-minute bed in high quality takes over
+      // 20 s to arrive. Ambience plays quietly under speech; its low-quality preview is a third the size.
+      const previews = input.kind === 'ambience' ? ['preview-lq-mp3', 'preview-hq-mp3'] : ['preview-hq-mp3', 'preview-lq-mp3'];
       const results = (Array.isArray(resData?.results) ? resData.results : []).map(r => ({
         id: r.id,
         name: r.name,
         duration: r.duration,
-        previewUrl: r.previews?.['preview-hq-mp3'] || r.previews?.['preview-lq-mp3'] || Object.values(r.previews || {})[0] || null,
+        previewUrl: previews.map(name => r.previews?.[name]).find(Boolean) || Object.values(r.previews || {})[0] || null,
         tags: Array.isArray(r.tags) ? r.tags.slice(0, 8) : []
       })).filter(r => r.previewUrl && !(input.kind === 'ambience' && musicalSound(r, query))).slice(0, 8);
       if (results.length > 1 && typeof input.moment === 'string' && input.moment.trim()) {
