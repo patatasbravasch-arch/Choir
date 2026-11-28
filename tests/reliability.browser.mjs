@@ -450,8 +450,8 @@ async function harness(mixerPreferences,mobile=false){
         if(request.action==='ping')result={ready:true};
         else if(request.action==='freesound'){
           if(state.foleyError){backend({namespace:'choir',id:request.id,error:state.foleyError});return;}
-          const {query,filter}=request.input,bed=filter==='duration:[10 TO 120]';
-          result={results:state.noFoleyResults || query.split(' ').length>(state.foleyWords || 9)?[]:[{id:123,name:query,previewUrl:bed?`https://freesound.test/ambience.mp3?q=${encodeURIComponent(query)}`:'https://freesound.test/preview.mp3'}]};
+          const {query,filter}=request.input,bed=/^duration:\[10 TO /.test(filter);
+          result={results:state.noFoleyResults || query.split(' ').length>(state.foleyWords || 9) || state.noShortBeds && filter==='duration:[10 TO 60]'?[]:[{id:123,name:query,previewUrl:bed?`https://freesound.test/ambience.mp3?q=${encodeURIComponent(query)}`:'https://freesound.test/preview.mp3'}]};
         }
         else if(request.action==='sfx'){
           if(state.sfxError){backend({namespace:'choir',id:request.id,error:state.sfxError});return;}
@@ -1361,6 +1361,18 @@ test('Fish voice IDs can be assigned, described, auditioned and restored in both
  }
 });
 
+test('ambience looks for a loop of up to a minute first and widens the search only when none exists',async()=>{
+ for(const noShortBeds of [false,true]){
+  const h=await harness();try{
+   await configureFoley(h);h.state.noShortBeds=noShortBeds;h.message.content='Rain drummed on the roof. She listened.';
+   await h.plan();await h.play();
+   const searches=h.requests.filter(request=>request.action==='freesound' && request.input.kind==='ambience').map(request=>[request.input.query,request.input.filter]);
+   assert.deepEqual(searches,noShortBeds?[['rain','duration:[10 TO 60]'],['rain','duration:[10 TO 120]']]:[['rain','duration:[10 TO 60]']]);
+   assert.equal(h.audios.filter(audio=>audio.loop).length,1,'the bed plays either way');
+  }finally{await h.close();}
+ }
+});
+
 test('sound choices are asked while the speakers are cast and their cues land on the plan\'s segments',async()=>{
  const h=await harness();try{
   await configureFoley(h);h.message.content='Rain drummed on the roof. The page snapped under her thumb. "Wait," the guard said.';
@@ -1706,7 +1718,7 @@ test('ambience beds start at their anchor, loop under speech, crossfade, follow 
   h.$('pause').click();assert.equal(voices(h)[3].paused,false);assert.equal(tavern.paused,false);
   h.state.blockAudio=false;voices(h)[3].onended();await until(()=>h.$('status').textContent.includes('Playback finished'));
   assert.equal(tavern.paused,false);await until(()=>tavern.paused);assert.equal(h.$('stop').disabled,true);
-  assert.equal(h.state.bedFetches.length,2);assert.deepEqual(h.requests.filter(request=>request.action==='freesound').map(request=>request.input.filter),['duration:[10 TO 120]','duration:[10 TO 120]']);
+  assert.equal(h.state.bedFetches.length,2);assert.deepEqual(h.requests.filter(request=>request.action==='freesound').map(request=>request.input.filter),['duration:[10 TO 60]','duration:[10 TO 60]']);
   assert.equal(h.synthesis.map(request=>request.text.replace(/^\[Calm\]\s*/,'')).join(' '),scene);
  }finally{await h.close();}
 });
@@ -1956,7 +1968,8 @@ test('Cue keeps a bed across paragraphs until a stop entry, stop() or cancellati
   await until(()=>beds(h).length===3 && !beds(h)[2].paused);ctrl.abort();await assert.rejects(pending,{name:'AbortError'});assert.ok(h.audios.every(audio=>audio.paused));
   h.state.blockAudio=false;h.state.noFoleyResults=true;assert.equal((await bridge.playParagraph({text:'The tavern was full.'})).played,1);
   await until(()=>/SFX skipped: No Freesound result for "tavern crowd"/.test(h.$('sfxStatus').textContent));assert.equal(beds(h).length,3);
-  assert.deepEqual(h.requests.filter(request=>request.action==='freesound').map(request=>request.input.query).slice(-2),['rain','tavern crowd'],'no single-word "tavern" retry');
+  // A loop of up to a minute is searched first, then the full range; never the single word.
+  assert.deepEqual(h.requests.filter(request=>request.action==='freesound').map(request=>[request.input.query,request.input.filter]).slice(-3),[['rain','duration:[10 TO 60]'],['tavern crowd','duration:[10 TO 60]'],['tavern crowd','duration:[10 TO 120]']],'no single-word "tavern" retry');
  }finally{await h.close();}
 });
 

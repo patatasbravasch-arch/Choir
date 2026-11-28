@@ -1047,11 +1047,15 @@ const SPOKEN_CHARS_PER_SECOND=15;
 // Prefetch counts clips, but clips differ a lot in length: after several short
 // lines, a long clip requested only one clip ahead cannot be ready in time.
 // horizonSeconds also requests every clip needed within that much estimated
-// playback, so long clips start generating while short ones play.
+// playback, so long clips start generating while short ones play. The horizon
+// starts where the clip at start ends: nothing measures again while one clip
+// plays, so counting a minute-long clip would leave the lines after it
+// unrequested until it ended, and the next one would be heard only after its
+// synthesis.
 function speechLookaheadEnd(segments,start,prefetch,{excluded=()=>false,cached=()=>false,horizonSeconds=0}={}) {
   if(!(prefetch>0))return start;
   const seconds=segment=>segment && !segment.kind && !excluded(segment)?String(segment.text || '').length/SPOKEN_CHARS_PER_SECOND:0;
-  let remaining=prefetch,end=start,ahead=seconds(segments[start]);
+  let remaining=prefetch,end=start,ahead=0;
   for(let index=start+1;index<segments.length;index++){
     const segment=segments[index];
     if(!segment.kind && !excluded(segment) && !cached(segment,index)){
@@ -1975,7 +1979,11 @@ const musicTerms = (list, allowed, max) => {
 // Gestures and looks make no sound a listener could recognize ("hands in pockets",
 // "nod", "glance"); a model sometimes still asks for them.
 const SILENT_SOUND=/\b(?:hands?\s+(?:in(?:to)?\s+)?(?:\w+\s+)?pockets?|nods?|nodding|shrugs?|shrugging|smiles?|smiling|grins?|grinning|smirks?|glances?|glancing|stares?|staring|gazes?|gazing|looks?|looking|winks?|blinks?|frowns?|pouts?|thinks?|thinking|eye\s*rolls?|rolls?\s+(?:her|his|their)?\s*eyes)\b/i;
-const silentSoundQuery=query=>SILENT_SOUND.test(String(query || ''));
+// Breaths, sighs, laughs and other voice sounds are the voice actors' to perform: an effect of
+// "sharp intake of breath" would play the sound twice. Words also used for things (an engine hum,
+// a floor groan, crowd chatter, a bird's cry) are left out, so those effects still play.
+const VOCAL_SOUND=/\b(?:breath(?:e|es|ing|s)?|inhales?|inhaling|exhales?|exhaling|gasp(?:s|ing)?|sigh(?:s|ing)?|laugh(?:s|ing|ter)?|giggl(?:e|es|ing)|chuckl(?:e|es|ing)|snicker(?:s|ing)?|scream(?:s|ing)?|shout(?:s|ing)?|yell(?:s|ing)?|sob(?:s|bing)?|whimper(?:s|ing)?|whisper(?:s|ing)?|cough(?:s|ing)?|sneez(?:e|es|ing)|yawn(?:s|ing)?|speech|voices?|talking)\b/i;
+const skippedEffectQuery=query=>SILENT_SOUND.test(String(query || '')) || VOCAL_SOUND.test(String(query || ''));
 
 function segmentSoundCues(value, text, kind='sfx') {
   const cues = (Array.isArray(value) ? value : value ? [value] : []).flatMap(cue => {
@@ -1986,7 +1994,7 @@ function segmentSoundCues(value, text, kind='sfx') {
       if (!sound.feels.length && !sound.genres.length && !sound.keywords.length) return [];
     } else if (!stop) {
       const query = typeof cue?.query === 'string' ? cue.query.trim().replace(/\s+/g, ' ') : '';
-      if (!query || kind === 'sfx' && silentSoundQuery(query)) return [];
+      if (!query || kind === 'sfx' && skippedEffectQuery(query)) return [];
       sound = {query};
     }
     const trigger = typeof cue.trigger === 'string' ? cue.trigger.trim() : '';
@@ -2257,7 +2265,7 @@ function injectedSoundCues(segments, plan) {
     return entries.flatMap(entry=>{
       const key=String(entry.trigger || '').toLowerCase().replace(/\s+/g,' ').trim(),from=(used.get(key) ?? -1)+1;
       const segment=segments.findIndex((item,index)=>index>=from && cueOffset(String(item.text || ''),entry.trigger)>=0);
-      if(segment<0 || entries===plan.sfx && silentSoundQuery(entry.query))return [];
+      if(segment<0 || entries===plan.sfx && skippedEffectQuery(entry.query))return [];
       used.set(key,segment);
       return [{segment,trigger:entry.trigger,query:entry.query}];
     });
@@ -4743,7 +4751,7 @@ export async function setup(ctx) {
     for(const layer of [...Object.values(beds),...fadingBeds])if(layer)bedVolume(layer);
   }
   // Ambience and music each loop one bed under speech; a replaced bed fades out while the next fades in.
-  const BED_LEVEL={ambience:0.25,music:0.2},BED_NAME={ambience:'Ambience',music:'Music'},AMBIENCE_FADE_MS=1500,AMBIENCE_FILTER='duration:[10 TO 120]',fadingBeds=new Set(),beds={ambience:null,music:null};
+  const BED_LEVEL={ambience:0.25,music:0.2},BED_NAME={ambience:'Ambience',music:'Music'},AMBIENCE_FADE_MS=1500,AMBIENCE_FILTER='duration:[10 TO 120]',AMBIENCE_SHORT_FILTER='duration:[10 TO 60]',fadingBeds=new Set(),beds={ambience:null,music:null};
   const bedVolume=layer=>{if(layer.audio){const volume=effectVolume(layer.kind)*BED_LEVEL[layer.kind]*layer.level;if(layer.gain)layer.gain.gain.value=volume;else layer.audio.volume=volume;syncPlayedAudio();}};
   const bedEnabled=kind=>kind==='music'?config?.enableMusic===true:config?.enableAmbience!==false;
   const continuousMusic=()=>config?.enableMusic===true && config?.loopMusic===true;
@@ -8687,9 +8695,12 @@ export async function setup(ctx) {
     if(!apiKey)throw new Error('Configure a Freesound API key in Playback → Soundscape');
     let previewUrl;
     // Freesound requires every search word to match: retry shorter, but never with one generic word.
-    for(const words of soundQueryFallbacks(query)){
+    // A bed loops, so a file of up to a minute serves as well as a longer one and downloads in a
+    // fraction of the time; the bed's full range is searched only when nothing that short exists.
+    const ranges=seg.kind==='ambience' && filter===AMBIENCE_FILTER?[AMBIENCE_SHORT_FILTER,filter]:[filter];
+    for(const [words,range] of ranges.flatMap(range=>soundQueryFallbacks(query).map(words=>[words,range]))){
       if(previewUrl)break;
-      const result=await rpc('freesound',{query:words,filter,apiKey,kind:seg.kind,moment:seg.moment,
+      const result=await rpc('freesound',{query:words,filter:range,apiKey,kind:seg.kind,moment:seg.moment,
         decisionConnection:snapshot.decisionConnection,jevApiKey:snapshot.jevApiKey,jevEndpoint:snapshot.jevEndpoint},signal,10000);
       signal.throwIfAborted();
       previewUrl=result?.results?.find(sound=>sound.previewUrl)?.previewUrl;

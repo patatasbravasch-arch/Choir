@@ -1079,7 +1079,7 @@ export async function setup(ctx) {
     for(const layer of [...Object.values(beds),...fadingBeds])if(layer)bedVolume(layer);
   }
   // Ambience and music each loop one bed under speech; a replaced bed fades out while the next fades in.
-  const BED_LEVEL={ambience:0.25,music:0.2},BED_NAME={ambience:'Ambience',music:'Music'},AMBIENCE_FADE_MS=1500,AMBIENCE_FILTER='duration:[10 TO 120]',fadingBeds=new Set(),beds={ambience:null,music:null};
+  const BED_LEVEL={ambience:0.25,music:0.2},BED_NAME={ambience:'Ambience',music:'Music'},AMBIENCE_FADE_MS=1500,AMBIENCE_FILTER='duration:[10 TO 120]',AMBIENCE_SHORT_FILTER='duration:[10 TO 60]',fadingBeds=new Set(),beds={ambience:null,music:null};
   const bedVolume=layer=>{if(layer.audio){const volume=effectVolume(layer.kind)*BED_LEVEL[layer.kind]*layer.level;if(layer.gain)layer.gain.gain.value=volume;else layer.audio.volume=volume;syncPlayedAudio();}};
   const bedEnabled=kind=>kind==='music'?config?.enableMusic===true:config?.enableAmbience!==false;
   const continuousMusic=()=>config?.enableMusic===true && config?.loopMusic===true;
@@ -5023,9 +5023,12 @@ export async function setup(ctx) {
     if(!apiKey)throw new Error('Configure a Freesound API key in Playback → Soundscape');
     let previewUrl;
     // Freesound requires every search word to match: retry shorter, but never with one generic word.
-    for(const words of soundQueryFallbacks(query)){
+    // A bed loops, so a file of up to a minute serves as well as a longer one and downloads in a
+    // fraction of the time; the bed's full range is searched only when nothing that short exists.
+    const ranges=seg.kind==='ambience' && filter===AMBIENCE_FILTER?[AMBIENCE_SHORT_FILTER,filter]:[filter];
+    for(const [words,range] of ranges.flatMap(range=>soundQueryFallbacks(query).map(words=>[words,range]))){
       if(previewUrl)break;
-      const result=await rpc('freesound',{query:words,filter,apiKey,kind:seg.kind,moment:seg.moment,
+      const result=await rpc('freesound',{query:words,filter:range,apiKey,kind:seg.kind,moment:seg.moment,
         decisionConnection:snapshot.decisionConnection,jevApiKey:snapshot.jevApiKey,jevEndpoint:snapshot.jevEndpoint},signal,10000);
       signal.throwIfAborted();
       previewUrl=result?.results?.find(sound=>sound.previewUrl)?.previewUrl;

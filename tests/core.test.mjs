@@ -1041,6 +1041,9 @@ test('lookahead also requests every clip needed within the time horizon, so a lo
   assert.equal(speechLookaheadEnd(replies,0,1,{horizonSeconds:45}),4);
   assert.equal(speechLookaheadEnd([clip(1500),clip(1500),clip(1500)],0,1,{horizonSeconds:45}),1);
   assert.equal(speechLookaheadEnd(replies,0,0,{horizonSeconds:45}),0);
+  // While a minute of narration plays, the lines after it are made: in a real group chat the
+  // 232-character line was requested only when the 800-character clip ended, leaving 4 s of silence.
+  assert.equal(speechLookaheadEnd([clip(800),clip(36),clip(232),clip(100)],0,1,{horizonSeconds:45}),3);
 });
 
 test('a casting block written with the reply is read, hidden from speech, mapped to quotes and sounds',async()=>{
@@ -1409,4 +1412,19 @@ test('sounds chosen on the reply\'s own pieces move onto the plan\'s segments by
   assert.deepEqual(placed.at(-1).music.map(entry=>entry.trigger),['And this']);
   // The placed cues pass the plan's own check of their words.
   assert.deepEqual(validatePlan({segments:placed},transcript,config).segments.flatMap(segment=>[...(segment.sfx || []),...(segment.ambience || [])].map(cue=>cue.query)),['page turn','rain']);
+});
+
+test('voice sounds are left to the voice actors, while effects that share a word still play',async()=>{
+  const {readInjectedPlan,injectedSoundCues}=await import('../src/core.js');
+  // Long enough for the six cues each list needs.
+  const text='The effect was immediate. The engine hummed and the floor groaned while a crow cried above the crowd.'+' The night went on.'.repeat(130);
+  const segments=[{speaker:'Narrator',text}],cue=query=>({segment:0,trigger:'The effect was immediate',query});
+  const kept=queries=>parseSoundCues(JSON.stringify({cues:queries.map(cue)}),segments).cues.map(entry=>entry.query);
+  // The real planner asked for these; the voices already perform them.
+  assert.deepEqual(kept(['sharp intake of breath','soft sigh','nervous laughter','gasp','coughing','whispering voices']),[]);
+  assert.deepEqual(kept(['engine hum','floor groan','crow cry','crowd chatter','metal shriek','door slam']),['engine hum','floor groan','crow cry','crowd chatter','metal shriek','door slam']);
+  // Ambience may still be a crowd's voices, and sounds written with the reply follow the same rule.
+  assert.deepEqual(parseSoundCues(JSON.stringify({cues:[],ambience:[{segment:0,trigger:'The effect',query:'tavern voices'}]}),segments).ambience.map(entry=>entry.query),['tavern voices']);
+  const written=readInjectedPlan('x<!--choir\nSFX|sharp breath|The effect was immediate\nSFX|engine hum|The engine hummed\n-->');
+  assert.deepEqual(injectedSoundCues(segments,written).cues.map(entry=>entry.query),['engine hum']);
 });

@@ -186,6 +186,14 @@ test('without Lumiverse decisions a Jev key picks the Freesound clip through the
   assert.match(body.questions.q0.instructions,/^The story needs a looping background ambience for this moment\. Wanted sound: "night wind"\./);
 });
 
+test('ambience uses the smaller low-quality Freesound preview and effects keep the high-quality one',async()=>{
+  const both=[{id:7,name:'Rain loop',duration:40,tags:['rain'],previews:{'preview-hq-mp3':'https://freesound.test/rain-hq.mp3','preview-lq-mp3':'https://freesound.test/rain-lq.mp3'}},
+    {id:8,name:'Wind',duration:30,tags:['wind'],previews:{'preview-hq-mp3':'https://freesound.test/wind-hq.mp3'}}];
+  const urls=async kind=>{const h=await harness(null,async()=>({status:200,body:JSON.stringify({results:both})}));h.send('freesound',{apiKey:'test-freesound-key',query:'rain',kind});return JSON.parse(JSON.stringify((await h.result()).message.result.results)).map(sound=>sound.previewUrl);};
+  assert.deepEqual(await urls('ambience'),['https://freesound.test/rain-lq.mp3','https://freesound.test/wind-hq.mp3']);
+  assert.deepEqual(await urls('sfx'),['https://freesound.test/rain-hq.mp3','https://freesound.test/wind-hq.mp3']);
+});
+
 test('Freesound keeps its top result without a story moment or Decision model and when the choice fails or is slow',async()=>{
   const topFirst=async(input,decisions,cors=search,deadline)=>{
     const h=await harness(null,cors,null,deadline,null,decisions);
