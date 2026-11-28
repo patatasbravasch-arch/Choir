@@ -1520,6 +1520,28 @@ const emptyCast=()=>({speakers:new Map(),styles:new Map(),npcs:new Map(),languag
 
 // llm(messages) resolves to the answer text; empty text means the provider blocked or refused the request.
 // Resolves to a plan with unit_ids for resolvePlanReferences, or null when no casting came back.
+// "…," Hannah whispered. / "…," whispered Hannah. / Hannah said, "…": a name and a speech verb
+// right beside the quote. Only a cast member's name counts (pronouns and unknown names say
+// nothing), and two tags naming different people cancel out. "Hannah had said" is no tag.
+const TAG_NAME='([\\p{Lu}][\\p{L}\\p{M}\'’-]*(?:\\s+[\\p{Lu}][\\p{L}\\p{M}\'’-]*){0,2})';
+function taggedSpeaker(transcript,unit,resolve){
+  if(unit?.kind!=='dialogue')return null;
+  const verbs=SPEECH_VERBS.source,after=transcript.slice(unit.end,unit.end+80).split('\n')[0],before=transcript.slice(Math.max(0,unit.start-80),unit.start).split('\n').at(-1);
+  // A quote ending in a full stop ends its sentence: in '"Wait." Alice said, "Go."' the tag
+  // that follows introduces the next quote. Only ",", "!", "?", "…" or a dash lead into a tag.
+  const leadsIntoTag=/[,!?…—–-]$/.test(unit.text.replace(/["”“»«」』]+$/,'').trimEnd());
+  const names=[
+    leadsIntoTag && new RegExp(`^[\\s,]*${TAG_NAME}\\s+${verbs}`,'u').exec(after)?.[1],
+    leadsIntoTag && new RegExp(`^[\\s,]*${verbs}\\s+${TAG_NAME}(?![\\p{L}'’])`,'u').exec(after)?.[1],
+    // "Hannah said softly, " leads into the quote; "Alice said nothing, and Bob smiled:" does not.
+    new RegExp(`${TAG_NAME}\\s+${verbs}[^.!?"“”«»,:]{0,25}[,:]\\s*$`,'u').exec(before)?.[1]
+  ].filter(Boolean);
+  // A capitalized sentence opener ("Then Hannah said") is tried without its first words too.
+  const actors=names.map(name=>{const words=name.split(/\s+/);for(let from=0;from<words.length;from++){const part=words.slice(from).join(' ');if(part!=='I'){const actor=resolve(part);if(actor)return actor;}}return null;});
+  const found=[...new Set(actors.filter(Boolean))];
+  return found.length===1 && actors.every(Boolean)?found[0]:null;
+}
+
 async function castReply(transcript, config, context, llm) {
   config=reconcileCastDuplicates(config);
   const units=speechSourceUnits(transcript),dialogue=units.filter(unit=>unit.kind==='dialogue').map(unit=>unit.id);
@@ -1568,11 +1590,16 @@ async function castReply(transcript, config, context, llm) {
   const resolveActor=castIdentityResolver(actors,[...cast.speakers.values(),...[...cast.npcs.values()].map(actor=>actor.name)]);
   let guessed=0;
   dialogue.forEach((id,index)=>{
-    if(!cast.speakers.has(id))guessed++;
     const answered=cast.speakers.get(id) ?? dialogue.slice(0,index).map(previous=>cast.speakers.get(previous)).filter(name=>name!==undefined).at(-1) ?? 'NOT_SPOKEN';
-    const actor=resolveActor(answered);
+    const notSpoken=['not spoken','nobody','narrator',''].includes(normalizeName(answered).replace(/_/g,' '));
+    // A tag beside the quote ("…," Hannah whispered) names its speaker, even when the planner
+    // answered someone else (seen live: two runs out of three on the same reply). A quote the
+    // planner calls not spoken (a citation, remembered words) and a group line stay as answered.
+    const tagged=notSpoken || unisonSpeakers(transcript,units[id],config)?.length>=2?null:taggedSpeaker(transcript,units[id],resolveActor);
+    if(!cast.speakers.has(id) && !tagged)guessed++;
+    const actor=tagged || resolveActor(answered);
     if(actor)speakers.set(id,actor);
-    else if(['not spoken','nobody','narrator',''].includes(normalizeName(answered).replace(/_/g,' ')))speakers.set(id,narrator);
+    else if(notSpoken)speakers.set(id,narrator);
     else {
       const existing=castIdentityResolver([...newNames.values()].map(speaker=>({speaker})),[...cast.speakers.values()])(answered);
       const key=castKey(answered);if(!newNames.has(key))newNames.set(key,existing?.speaker || answered);speakers.set(id,newNames.get(key));
@@ -2046,10 +2073,14 @@ const AMBIENCE_LIMIT = 3, MUSIC_LIMIT = 3;
 // sound is better than a random one. Sound files are named source then sound ("cloth
 // rustle", "door slam"), so shorter searches keep the trailing words first.
 const QUERY_PARTICLES=new Set(['a','an','the','of','on','in','at','to','into','onto','up','down','out','off','away','back','over','with','by','from','for','and']);
+// Sound files are often named in the singular: "drone rotors" found nothing where "drone rotor" may.
+const singularWord=word=>word.length<4 || /(?:ss|us|is)$/i.test(word)?word:word.replace(/ies$/i,'y').replace(/(sh|ch|x|z|ss)es$/i,'$1').replace(/([^s])s$/i,'$1');
 function soundQueryFallbacks(query){
   const words=String(query || '').trim().split(/\s+/).filter(Boolean);
-  if(words.length<3)return words.length?[words.join(' ')]:[];
-  const candidates=[words.join(' ')];
+  if(!words.length)return [];
+  const singular=words.map(singularWord).join(' ');
+  if(words.length<3)return [...new Set([words.join(' '),singular])];
+  const candidates=[words.join(' '),singular];
   // Small words such as "on" and "in" rarely appear in sound names or tags, so "heels on wood" can find nothing; "heels wood" is tried next.
   const bare=words.filter(word=>!QUERY_PARTICLES.has(word.toLowerCase()));
   if(bare.length>=2 && bare.length<words.length)candidates.push(bare.join(' '));
@@ -2273,13 +2304,27 @@ function injectedSoundCues(segments, plan) {
   return {cues:place(plan.sfx),ambience:place(plan.ambience)};
 }
 
+// A roleplay model sometimes lists story paragraphs as SKIP rows: in a live test the reply's
+// opening paragraph and two paragraphs with dialogue were dropped. As in the non-story check,
+// cutting story is worse than reading a meta line, so a line with dialogue, a full sentence of
+// six words or more, or any line of 80 characters or more is story unless it starts like markup,
+// a list or a label ("Status:", "Author note:") or holds a tracker's | separators.
+const META_LINE_START=/^\s*(?:[\[\(\{<#|•·=~]|[-*]\s|\d+[.)]\s)/;
+function storyLikeLine(line){
+  const text=String(line || '').trim(),dialogue=/["“”«»「」『』„]/.test(text);
+  if(META_LINE_START.test(text) || text.includes('|') || !dialogue && /^[^:]{1,30}:/.test(text.replace(/^[*_~\s]+/,'')))return false;
+  const words=text.split(/\s+/).filter(word=>/\p{L}/u.test(word)).length;
+  // Roleplay actions in *asterisks* end after the emphasis marks.
+  return dialogue || text.length>=80 || words>=6 && /[.!?…]["”’)\]]?$/.test(text.replace(/[*_~]+$/,''));
+}
+
 // SKIP rows name the first words of lines that are not story (trackers, stat
 // lists, headers); they replace the non-story check for this reply.
 function injectedSkipLines(lines, plan) {
   const starts=(plan?.skip || []).map(plainWords).filter(start=>start.length);
   // Rows copy a line's first 4 words, so a shorter row names a whole short line:
   // "SKIP|Anna" (a stat-block name) must not drop "Anna walked into the tavern."
-  return lines.flatMap((line,index)=>{const own=plainWords(line);return starts.some(start=>start.every((word,at)=>own[at]===word) && (start.length>=4 || own.length===start.length))?[index]:[];});
+  return lines.flatMap((line,index)=>{const own=plainWords(line);return !storyLikeLine(line) && starts.some(start=>start.every((word,at)=>own[at]===word) && (start.length>=4 || own.length===start.length))?[index]:[];});
 }
 
 // Sent with every roleplay generation, so it asks only for rows Choir will use: SKIP when
@@ -2300,7 +2345,7 @@ function injectionPrompt({cast=[], sfx=false, ambience=false, skip=true, languag
     ...sounds,
     '-->',
     'One Q row per quoted passage of dialogue in your reply, in order (Q1 is the first "…" quote); first words are the first 3 words inside its quotation marks, copied exactly. Speaker is the exact name of who says it aloud; use NOT_SPOKEN for quoted words nobody says aloud (terms, signs, written text, remembered speech). Cast: '+(cast.length?cast.map(name=>castField(name,mark)).join(', '):'none listed')+'.'+(cast.some(name=>String(name).includes('|'))?` (${mark} is part of a name; copy it exactly, never as |.)`:''),
-    ...(skip?['For each line of your reply that is not story to be read aloud (status or tracker lines, stat lists, headers, menus, notes to the reader), add SKIP|its first 4 words, copied exactly. Write no SKIP rows when every line is story.']:[]),
+    ...(skip?['For each line of your reply that is not story to be read aloud (status or tracker lines, stat lists, headers, menus, notes to the reader), add SKIP|its first 4 words, copied exactly. Narration and dialogue are never SKIP. Write no SKIP rows when every line is story.']:[]),
     'For each speaker not in the cast, add one separate NPC row: NPC|Name|female, male or neutral|young, middle-aged or old and 1 to 3 tone words. Their Q rows use just the name.',
     ...(language?['LANG is the ISO 639-1 code of the language your reply is written in (en, fr, ja…).']:[]),
     'delivery is 2 to 6 words of tone for that line, restrained unless the scene clearly calls for more, e.g. "warm, slightly amused" or "quiet, tense".'

@@ -4,6 +4,11 @@ Release notes for Choir, newest first. Changes since 1.1.9-staging.64 are on the
 
 ## Since 1.1.9-staging.64
 
+**Story paragraphs are never skipped by mistake, tagged lines keep their speaker.** Found in a full live test.
+- With **Plan inside the reply**, the model writing a reply marked four story paragraphs as not story, including the opening one and two with dialogue, and Choir left them out of the audio. A line the reply marks to skip is now still read when it has dialogue, is a full sentence of six words or more, or is 80 characters or longer. It is skipped only if it starts like a label ("Status:", "Author note:"), a list or markup, or holds a tracker's `|` separators. The instruction now also says that narration and dialogue are never skipped.
+- When a quote has a name and a speech verb right beside it ("…," Hannah whispered / whispered Hannah / Hannah said, "…") and the name belongs to the cast, that character speaks the line, even if the planner answered someone else. In testing, the LLM planner gave Hannah's tagged line to Weston in two runs out of three. Pronouns, unknown names, "Hannah had said" and lines the planner calls not spoken are left as answered.
+- A sound search with a plural that finds nothing is tried in the singular, so "drone rotors" also tries "drone rotor".
+
 **Ambience on time, no silence after long narration, no breaths as effects.** Found by playing real replies with real voices.
 - Freesound sends each file at about 80 KB/s, so a two-minute ambience bed took over 20 seconds to arrive. In one test the rain started 18 seconds late, and in a short paragraph the wind never played at all. Ambience now uses Freesound's low-quality preview, which is a third the size and plays quietly under speech anyway. Loops of up to a minute are tried first, and longer ones only when none exists. Sound effects keep the high-quality preview.
 - While a long narration clip played, Choir did not ask for the lines after it until the clip ended. In a group chat this left 4 seconds of silence after a minute of narration. The next 45 seconds are now counted from the end of the clip that is playing.

@@ -55,9 +55,9 @@ test('a Freesound query without a match is retried shorter, keeping the sound, n
   // Real planned queries from a test chat.
   assert.deepEqual(core.soundQueryFallbacks('hand pull cloth rustle'),['hand pull cloth rustle','pull cloth rustle','hand pull cloth','cloth rustle','hand pull']);
   assert.deepEqual(core.soundQueryFallbacks('paper cup pick up'),['paper cup pick up','paper cup pick','paper cup']);
-  assert.deepEqual(core.soundQueryFallbacks('footsteps walking away'),['footsteps walking away','footsteps walking']);
+  assert.deepEqual(core.soundQueryFallbacks('footsteps walking away'),['footsteps walking away','footstep walking away','footsteps walking']);
   assert.deepEqual(core.soundQueryFallbacks('heavy metal bolt'),['heavy metal bolt','metal bolt','heavy metal']);
-  assert.deepEqual(core.soundQueryFallbacks('heels on wood'),['heels on wood','heels wood']);
+  assert.deepEqual(core.soundQueryFallbacks('heels on wood'),['heels on wood','heel on wood','heels wood']);
   assert.deepEqual(core.soundQueryFallbacks('ice in glass'),['ice in glass','ice glass']);
   for(const query of ['door slam','rain','  ',''])assert.deepEqual(core.soundQueryFallbacks(query),query.trim()?[query]:[]);
   for(const query of ['hand pull cloth rustle','handshake grip cloth','crowd murmuring room tone','paper cup pick up'])
@@ -1427,4 +1427,49 @@ test('voice sounds are left to the voice actors, while effects that share a word
   assert.deepEqual(parseSoundCues(JSON.stringify({cues:[],ambience:[{segment:0,trigger:'The effect',query:'tavern voices'}]}),segments).ambience.map(entry=>entry.query),['tavern voices']);
   const written=readInjectedPlan('x<!--choir\nSFX|sharp breath|The effect was immediate\nSFX|engine hum|The engine hummed\n-->');
   assert.deepEqual(injectedSoundCues(segments,written).cues.map(entry=>entry.query),['engine hum']);
+});
+
+test('a SKIP row written with the reply never drops a story paragraph, while meta lines still go',async()=>{
+  const {injectedSkipLines,readInjectedPlan,injectionPrompt,storyLikeLine}=await import('../src/core.js');
+  // The four lines a roleplay model marked SKIP in a live test, shortened.
+  const story=['The rain had been at it since four, drumming the flat roof of the laundry and finding its way down the wall.',
+    'He wiped his fingers on the rag, unhurried. "I\'m on the other side of the river."',
+    'He said sure, and pulled his jacket on, head down, as if it were more effort than it should be.',
+    'Inside, Hannah was still at the table with her coat on. "He\'s all right, that one."'];
+  const meta=['[Status] Day 3 | 21:40 | Harbor Inn','Mira — Mood: tired | Trust: 40%','What will you do?','- Ask about the letter','Status: day 3','Author note: next scene tomorrow.','*Author\'s note: thanks for reading!*','# Chapter Two','HP: 20/20 Mana 5 left'];
+  for(const line of story)assert.equal(storyLikeLine(line),true,line);
+  for(const line of meta)assert.equal(storyLikeLine(line),false,line);
+  const lines=[...story,...meta],plan=readInjectedPlan('x<!--choir\n'+lines.map(line=>`SKIP|${line.replace(/[^\p{L}\p{N}\s]/gu,' ').split(/\s+/).filter(Boolean).slice(0,4).join(' ')}`).join('\n')+'\n-->');
+  assert.deepEqual(injectedSkipLines(lines,plan),meta.map((_,index)=>story.length+index));
+  // A sentence of narration in asterisks is story too; only a list marker needs the space.
+  assert.equal(storyLikeLine('*She smiles softly and leans across the table.*'),true);
+  assert.match(injectionPrompt({cast:['Mira']}),/Narration and dialogue are never SKIP\./);
+});
+
+test('a speech tag beside a quote names its speaker when the planner answers someone else',async()=>{
+  const {castReply}=await import('../src/core.js');
+  const config={voices:[{id:'n'},{id:'w',gender:'male'},{id:'h',gender:'female'},{id:'k',gender:'male'}],fixed:[{speaker:'Narrator',voice:'n',style:''},{speaker:'Weston',voice:'w',style:''},{speaker:'Hannah',voice:'h',style:''},{speaker:'Katsuki Bakugo',voice:'k',style:'',aliases:['Bakugo']}],npcs:[],useStyle:false};
+  const speakers=async(text,rows)=>{const units=speechSourceUnits(text);return (await castReply(text,config,'',async()=>rows)).segments.filter((segment,index)=>units[index].kind==='dialogue').map(segment=>segment.speaker);};
+  // Seen live: deepseek-flash gave this line to Weston in two runs of three.
+  assert.deepEqual(await speakers('"Oh, that is wonderful news!" Weston said. "I was hoping you would say that," Hannah whispered.','D0|Weston|\nD2|Weston|'),['Weston','Hannah']);
+  assert.deepEqual(await speakers('"Run," whispered Hannah.','D0|Weston|'),['Hannah']);
+  assert.deepEqual(await speakers('Then Hannah said, "Go."','D1|Weston|'),['Hannah']);
+  assert.deepEqual(await speakers('"Stop," Bakugo snapped.','D0|Weston|'),['Katsuki Bakugo']);
+  // Pronouns, unknown names, "had said", a not-spoken answer and two different tags leave the planner's answer.
+  assert.deepEqual(await speakers('"Fine," she said.','D0|Weston|'),['Weston']);
+  assert.deepEqual(await speakers('"Fine," Paris said.','D0|Weston|'),['Weston']);
+  assert.deepEqual(await speakers('"Never," Hannah had said once.','D0|Weston|'),['Weston']);
+  assert.deepEqual(await speakers('"Exit," Hannah read aloud from the sign.','D0|NOT_SPOKEN|'),['Narrator']);
+  assert.deepEqual(await speakers('Weston said, "Hi," Hannah replied.','D1|Weston|'),['Weston']);
+  // A tag after a full stop introduces the next quote, and a clause that moves on to someone else is no tag.
+  assert.deepEqual(await speakers('"Wait." Hannah said, "Go."','D0|Weston|\nD2|Hannah|'),['Weston','Hannah']);
+  assert.deepEqual(await speakers('Hannah said nothing, and Weston smiled: "Go."','D1|Weston|'),['Weston']);
+});
+
+test('a plural sound search that finds nothing is tried in the singular',async()=>{
+  const {soundQueryFallbacks}=await import('../src/core.js');
+  assert.deepEqual(soundQueryFallbacks('drone rotors'),['drone rotors','drone rotor']);
+  assert.deepEqual(soundQueryFallbacks('glasses clink'),['glasses clink','glass clink']);
+  assert.deepEqual(soundQueryFallbacks('flies buzz'),['flies buzz','fly buzz']);
+  for(const query of ['glass clink','bus engine','door slam'])assert.deepEqual(soundQueryFallbacks(query),[query]);
 });
