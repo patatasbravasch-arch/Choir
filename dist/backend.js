@@ -2040,6 +2040,12 @@ const secondsOf = length => String(length || '').split(':').reduce((total, part)
 // Music downloads are capped at 25 MB; at Incompetech's 320 kbps that is about 10 minutes,
 // so hour-long pieces (~120 MB) are never picked only to fail. Unlisted lengths stay eligible.
 const MUSIC_MAX_SECONDS = 600;
+// An MP3 starts with an ID3v2 tag or an MPEG audio frame. Incompetech labels its files
+// application/octet-stream, so the bytes are checked instead of the label.
+function musicMp3Header(bytes){
+  if(bytes.length>=10 && bytes[0]===0x49 && bytes[1]===0x44 && bytes[2]===0x33 && bytes[3]>=2 && bytes[3]<=4 && bytes[4]!==0xff && !bytes.slice(6,10).some(byte=>byte&0x80))return true;
+  return bytes.length>=4 && bytes[0]===0xff && (bytes[1]&0xe0)===0xe0 && (bytes[1]&0x18)!==0x08 && (bytes[1]&0x06)===0x02 && (bytes[2]&0xf0)!==0xf0 && (bytes[2]&0x0c)!==0x0c;
+}
 // Music is a quiet bed under speech and it loops, so a sting, a piece under a minute (it would
 // restart at once) or a track with a singing voice comes only after every suitable piece, unless
 // the request asks for one. Keywords match whole words, singular or plural ("lute" is not "flute"),
@@ -2915,9 +2921,29 @@ async function getJson(url, headers, signal, service) {
 
 const MUSIC_BASE = 'https://incompetech.com/music/royalty-free/';
 const MUSIC_MAX_BYTES=25*1024*1024;
-function musicMp3Header(bytes){
-  if(bytes.length>=10 && bytes[0]===0x49 && bytes[1]===0x44 && bytes[2]===0x33 && bytes[3]>=2 && bytes[3]<=4 && bytes[4]!==0xff && !bytes.slice(6,10).some(byte=>byte&0x80))return true;
-  return bytes.length>=4 && bytes[0]===0xff && (bytes[1]&0xe0)===0xe0 && (bytes[1]&0x18)!==0x08 && (bytes[1]&0x06)===0x02 && (bytes[2]&0xf0)!==0xf0 && (bytes[2]&0x0c)!==0x0c;
+// A track fetched with the file API is served to the page at a same-origin address, so the page
+// downloads plain binary: no base64, no transfer parts, nothing held in this process. On a phone
+// the inline copy (a track as about 10 MB of text, rebuilt and decoded in the page) is what failed.
+// Lumiverse keeps a file 30 minutes after its last use, so a track asked for again within 20
+// minutes is the same file. Only the user who fetched it may download it, hence the user in the key.
+const MUSIC_LINK_REUSE_MS=20*60*1000,musicLinks=new Map();
+async function musicDownloadLink(url,userId,signal,refresh){
+  for(const [key,entry] of musicLinks)if(Date.now()-entry.usedAt>MUSIC_LINK_REUSE_MS)musicLinks.delete(key);
+  const key=JSON.stringify([userId || '',url]),kept=musicLinks.get(key);
+  if(kept && !refresh){kept.usedAt=Date.now();return {downloadUrl:kept.downloadUrl,size:kept.size};}
+  const files=spindle.files,file=await files.fetch(url,{userId,fileName:'Choir-music.mp3',maxBytes:MUSIC_MAX_BYTES,timeoutMs:60000,signal});
+  try{
+    signal.throwIfAborted();
+    if(!file?.fileId || !Number.isSafeInteger(file.size) || file.size<4 || file.size>MUSIC_MAX_BYTES)throw new Error('Invalid or oversized music download (25 MB limit).');
+    const downloadUrl=await files.getDownloadUrl(file.fileId,userId);
+    signal.throwIfAborted();
+    if(typeof downloadUrl!=='string' || !/^\/(?!\/)/.test(downloadUrl))throw new Error('Lumiverse returned an invalid music download address.');
+    musicLinks.set(key,{downloadUrl,size:file.size,usedAt:Date.now()});
+    return {downloadUrl,size:file.size};
+  }catch(error){
+    if(file?.fileId)try{await files.delete(file.fileId,userId);}catch{}
+    throw error;
+  }
 }
 async function downloadMusicAudio(url,userId,signal){
   // Incompetech labels its MP3 files application/octet-stream. The transparent
@@ -3521,6 +3547,13 @@ spindle.onFrontendMessage((message, userId, frontendSessionId) => {
     if (message.action === 'musicAudio') {
       const url = new URL(String(input.url || ''));
       if (url.protocol !== 'https:' || url.hostname !== 'incompetech.com' || url.username || url.password || url.port || !/^\/music\/royalty-free\/mp3-royaltyfree\/[^/]+\.mp3$/.test(url.pathname) || url.search || url.hash) throw new Error('Music audio URL is not an incompetech track.');
+      // With the file API's download address the page gets a link; older hosts, or a page whose
+      // download failed (input.inline), get the bytes in the reply as before.
+      if (input.inline !== true && typeof spindle.files?.fetch === 'function' && typeof spindle.files?.getDownloadUrl === 'function') {
+        const link = await musicDownloadLink(url.href, userId, controller.signal, input.refresh === true);
+        if (controller.signal.aborted) return;
+        send({result:{...link,mimeType:'audio/mpeg'}}); return;
+      }
       const audio = await downloadMusicAudio(url.href,userId,controller.signal);
       if (controller.signal.aborted) return;
       send({result:audio}); return;

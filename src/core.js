@@ -2039,6 +2039,12 @@ const secondsOf = length => String(length || '').split(':').reduce((total, part)
 // Music downloads are capped at 25 MB; at Incompetech's 320 kbps that is about 10 minutes,
 // so hour-long pieces (~120 MB) are never picked only to fail. Unlisted lengths stay eligible.
 export const MUSIC_MAX_SECONDS = 600;
+// An MP3 starts with an ID3v2 tag or an MPEG audio frame. Incompetech labels its files
+// application/octet-stream, so the bytes are checked instead of the label.
+export function musicMp3Header(bytes){
+  if(bytes.length>=10 && bytes[0]===0x49 && bytes[1]===0x44 && bytes[2]===0x33 && bytes[3]>=2 && bytes[3]<=4 && bytes[4]!==0xff && !bytes.slice(6,10).some(byte=>byte&0x80))return true;
+  return bytes.length>=4 && bytes[0]===0xff && (bytes[1]&0xe0)===0xe0 && (bytes[1]&0x18)!==0x08 && (bytes[1]&0x06)===0x02 && (bytes[2]&0xf0)!==0xf0 && (bytes[2]&0x0c)!==0x0c;
+}
 // Music is a quiet bed under speech and it loops, so a sting, a piece under a minute (it would
 // restart at once) or a track with a singing voice comes only after every suitable piece, unless
 // the request asks for one. Keywords match whole words, singular or plural ("lute" is not "flute"),

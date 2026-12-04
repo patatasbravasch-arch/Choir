@@ -90,6 +90,22 @@ function stagedMusic(bytes=new Uint8Array([0xff,0xfb,0x90,0,1,2,3])){
 const musicUrl='https://incompetech.com/music/royalty-free/mp3-royaltyfree/Jazz%20Brunch.mp3';
 const withMusicFiles=files=>harness(null,()=>{throw new Error('The transparent media proxy must not handle staged music files');},null,null,null,null,{}, {files});
 
+test('a host with download addresses gets a same-origin link to the track, reused while the file lives',async()=>{
+  const {files,calls}=stagedMusic(),links=[];files.getDownloadUrl=async(fileId,userId)=>{links.push({fileId,userId});return `/api/v1/spindle-files/choir/${fileId}`;};
+  const h=await withMusicFiles(files);
+  const ask=async(id,input={},user='user-a')=>{h.send('musicAudio',{url:musicUrl,...input},id,user);for(let i=0;i<500;i++){const reply=h.sent.find(item=>item.message.id===id && (item.message.result || item.message.error));if(reply)return JSON.parse(JSON.stringify(reply.message));await new Promise(resolve=>setTimeout(resolve,1));}throw Error('No reply');};
+  assert.deepEqual((await ask('one')).result,{downloadUrl:'/api/v1/spindle-files/choir/music-file',size:7,mimeType:'audio/mpeg'});
+  // No bytes pass through the backend, and the file stays for the page to download.
+  assert.equal(calls.reads.length,0);assert.equal(calls.deleted.length,0);assert.deepEqual(links,[{fileId:'music-file',userId:'user-a'}]);
+  assert.equal((await ask('two')).result.downloadUrl,'/api/v1/spindle-files/choir/music-file');assert.equal(calls.fetches.length,1,'the same track is not fetched again');
+  await ask('three',{},'user-b');assert.equal(calls.fetches.length,2,'another user gets a file of their own');
+  await ask('four',{refresh:true});assert.equal(calls.fetches.length,3,'an expired copy is fetched again');
+  const inline=await ask('five',{inline:true});assert.equal(inline.result.mimeType,'audio/mpeg');assert.equal(inline.result.base64,Buffer.from([0xff,0xfb,0x90,0,1,2,3]).toString('base64'));
+  // An address that is not same-origin is refused, and its file is removed.
+  const bad=stagedMusic();bad.files.getDownloadUrl=async()=>'https://elsewhere.example/track.mp3';const other=await withMusicFiles(bad.files);other.send('musicAudio',{url:musicUrl});
+  assert.match((await other.result()).message.error,/invalid music download address/);assert.equal(bad.calls.deleted.length,1);
+});
+
 test('music file downloads accept octet-stream MP3s and preserve every byte across host chunk and base64 boundaries',async()=>{
  for(const tail of [0,1,2]){
   const bytes=Uint8Array.from({length:1024*1024+tail},(_,index)=>index%251);bytes.set([0xff,0xfb,0x90,0]);

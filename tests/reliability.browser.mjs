@@ -381,6 +381,11 @@ async function harness(mixerPreferences,mobile=false){
   globalThis.Audio=FakeAudio;
   const connections=[{id:'a',name:'Narration provider',provider:'openai_tts',model:'model-a'},{id:'b',name:'Character provider',provider:'accent_tts',model:'model-b'}];
   globalThis.fetch=async(url,options={})=>{
+    if(String(url).startsWith('/api/v1/spindle-files/')){
+      (state.musicFetches ||= []).push({url,credentials:options.credentials});
+      const status=state.musicLinkStatus?.shift() ?? 200;
+      return status===200?new Response(new Uint8Array([0xff,0xfb,0x90,0,1,2,3,4]),{headers:{'Content-Type':'application/octet-stream'}}):new Response('gone',{status});
+    }
     if(url.endsWith('/spindle')){
       state.branchLookups=(state.branchLookups || 0)+1;if(state.branchLookupFails)throw Error('Branch information unavailable');
       return Response.json({extensions:[{identifier:'other-extension',metadata:{branch:'staging'}},{identifier:'choir',metadata:{branch:state.extensionBranch===undefined?'staging':state.extensionBranch}}]});
@@ -459,7 +464,11 @@ async function harness(mixerPreferences,mobile=false){
           result=state.soundCues || {cues:anchored({'page snapped':'page turn','glass shattered':'glass shatter'}),ambience:anchored({'Rain drummed':'rain','The tavern':'tavern crowd','Silence fell':''}),
             music:request.input.music?anchored({'Night fell':'Dark','The storm broke':'Intense','Dawn broke':'Bright','Music stopped':''}).map(({query,...entry})=>query?({...entry,feels:[query],genres:['Soundtrack'],keywords:['organ']}):entry):[]};
         }
-        else if(request.action==='musicAudio')result={base64:'QUJD',mimeType:'audio/mpeg'};
+        else if(request.action==='musicAudio'){
+          const answer=()=>state.musicLink && !request.input.inline?{downloadUrl:`/api/v1/spindle-files/choir/${request.input.url.split('/').pop()}`,size:8,mimeType:'audio/mpeg'}:{base64:'QUJD',mimeType:'audio/mpeg'};
+          if(state.holdMusicAudio){(state.heldMusicAudio ||= []).push(()=>backend?.({namespace:'choir',id:request.id,result:answer()}));return;}
+          result=answer();
+        }
         else if(request.action==='music'){
           if(state.musicError){backend({namespace:'choir',id:request.id,error:state.musicError});return;}
           const title=state.musicTitles?.[request.input.feels?.[0]] || state.musicTitle || 'Crypto',reply=()=>backend?.({namespace:'choir',id:request.id,result:{title,url:`https://incompetech.com/music/royalty-free/mp3-royaltyfree/${title}.mp3`}});
@@ -1788,6 +1797,51 @@ test('music changes from scary to romantic at a later cue within one narrated me
   const selection=h.requests.filter(request=>request.action==='music');assert.equal(selection.length,2);assert.deepEqual(selection[1].input.keywords,['romantic','piano']);assert.match(selection[1].input.moment,/tender smile/);
   h.state.blockAudio=false;voices(h)[1].onended();await until(()=>h.$('status').textContent.includes('Playback finished'));
  }finally{await h.close();}
+});
+
+const turnOnMusic=async h=>{h.$('showMixer').click();h.$('music').click();await until(()=>h.$('saveState').textContent==='Saved automatically');};
+const musicAsks=h=>h.requests.filter(request=>request.action==='musicAudio');
+
+test('music arrives as plain binary from the same-origin address the backend hands back, and an expired copy is fetched again',async()=>{
+ const h=await harness();try{
+  await turnOnMusic(h);h.state.musicLink=true;h.state.musicLinkStatus=[404];
+  h.message.content=scene;await h.plan();h.state.blockAudio=true;h.$('play').click();
+  await until(()=>beds(h).length===1 && !beds(h)[0].paused);
+  assert.deepEqual(musicAsks(h).map(({input})=>[input.refresh===true,input.inline===true]),[[false,false],[true,false]]);
+  assert.deepEqual(h.state.musicFetches,[{url:'/api/v1/spindle-files/choir/Crypto.mp3',credentials:'include'},{url:'/api/v1/spindle-files/choir/Crypto.mp3',credentials:'include'}]);
+  const blob=h.audioBlobs[h.audios.indexOf(beds(h)[0])];assert.equal(blob.type,'audio/mpeg');assert.deepEqual([...new Uint8Array(await blob.arrayBuffer())].slice(0,2),[0xff,0xfb]);
+  assert.equal(h.requests.filter(request=>request.action==='transferPart').length,0,'no base64 parts');
+ }finally{h.state.blockAudio=false;await h.close();}
+});
+
+test('a music address the page cannot download falls back to the bytes inside the reply',async()=>{
+ const h=await harness();try{
+  await turnOnMusic(h);h.state.musicLink=true;h.state.musicLinkStatus=[500];
+  h.message.content=scene;await h.plan();h.state.blockAudio=true;h.$('play').click();
+  await until(()=>beds(h).length===1 && !beds(h)[0].paused);
+  assert.deepEqual(musicAsks(h).map(({input})=>input.inline===true),[false,true]);
+  assert.equal(await h.audioBlobs[h.audios.indexOf(beds(h)[0])].text(),'ABC');
+ }finally{h.state.blockAudio=false;await h.close();}
+});
+
+test('music tracks download one at a time in the order heard, once per track, and keep downloading when playback stops',async()=>{
+ const h=await harness();try{
+  await turnOnMusic(h);h.state.musicTitles={Dark:'Crypto',Bright:'Sunrise'};h.state.holdMusicAudio=true;
+  h.message.content='Night fell. "Hello." Dawn broke. "Wait."';await h.plan();h.state.blockAudio=true;h.$('play').click();
+  await until(()=>musicAsks(h).length===1);await new Promise(resolve=>setTimeout(resolve,30));
+  // The later track waits for the one heard first.
+  assert.deepEqual(musicAsks(h).map(({input})=>input.url.split('/').pop()),['Crypto.mp3']);
+  // Stopping playback leaves the download running; playing again asks for nothing new.
+  h.$('stop').click();await until(()=>!h.$('stop').disabled || h.$('status').textContent.includes('Stopped'));
+  h.$('play').click();await new Promise(resolve=>setTimeout(resolve,30));
+  assert.equal(musicAsks(h).filter(({input})=>input.url.endsWith('Crypto.mp3')).length,1);
+  h.state.holdMusicAudio=false;for(const release of h.state.heldMusicAudio.splice(0))release();
+  await until(()=>musicAsks(h).length===2);assert.ok(musicAsks(h)[1].input.url.endsWith('Sunrise.mp3'));
+  for(const release of h.state.heldMusicAudio.splice(0))release();
+  await until(()=>beds(h).length>=1 && !beds(h)[0].paused);
+  // The opening track was still asked for only once.
+  assert.equal(musicAsks(h).filter(({input})=>input.url.endsWith('Crypto.mp3')).length,1);
+ }finally{h.state.blockAudio=false;h.state.holdMusicAudio=false;for(const release of h.state.heldMusicAudio?.splice(0) || [])release();await h.close();}
 });
 
 test('a music marker proxies the chosen incompetech track under speech with its credit and follows the Music slider and pause',async()=>{
