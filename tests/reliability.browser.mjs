@@ -731,6 +731,68 @@ test('the drawer starts without branch badges or branch metadata requests',async
  }finally{await h.close();}
 });
 
+test('Retry save after returning to a chat keeps the preferences changed in another chat meanwhile',async()=>{
+  const h=await harness();try{
+    h.store.set('chat:chat-b',structuredClone(h.store.get('chat:chat-a')));
+    const edit=(name,value)=>{h.$(name).value=value;h.$(name).dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));};
+    h.state.failConfigSave=true;edit('prefetch','2');await until(()=>h.$('saveState').textContent.includes('Save failed'));
+    h.state.active='chat-b';h.subscriptions.get('chat.active')();await until(()=>h.$('saveState').textContent==='Saved settings restored');
+    h.state.failConfigSave=false;edit('defaultAccent','General American English');await until(()=>h.$('saveState').textContent==='Saved automatically');
+    assert.equal(h.store.get('settings:global').defaultAccent,'General American English');
+    h.state.active='chat-a';h.subscriptions.get('chat.active')();await until(()=>h.$('saveState').textContent.includes('Retry save'));
+    assert.equal(h.$('defaultAccent').value,'General American English','the editors show the current preference');assert.equal(h.$('prefetch').value,'2','and the edit that was not saved');
+    h.$('save').click();await until(()=>h.$('saveState').textContent==='Settings saved');
+    assert.equal(h.store.get('settings:global').defaultAccent,'General American English');assert.equal(h.store.get('chat:chat-a').prefetch,2);
+  }finally{await h.close();}
+});
+
+test('Save never writes this chat\'s cast into a chat opened while it was saving',async()=>{
+  const h=await harness();try{
+    const original=structuredClone(h.store.get('chat:chat-a'));
+    h.store.set('chat:chat-b',{...structuredClone(original),fixed:original.fixed.map(actor=>({...actor,speaker:actor.speaker==='Mira'?'Other lead':actor.speaker}))});
+    h.state.configDelay=60;h.$('chunk').value='8000';h.$('chunk').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));
+    h.$('save').click();await new Promise(resolve=>setTimeout(resolve,10));
+    h.state.active='chat-b';h.subscriptions.get('chat.active')();await until(()=>h.$('saveState').textContent==='Saved settings restored');
+    await new Promise(resolve=>setTimeout(resolve,300));
+    assert.deepEqual(h.store.get('chat:chat-b').fixed.map(actor=>actor.speaker),original.fixed.map(actor=>actor.speaker==='Mira'?'Other lead':actor.speaker));
+    assert.equal(h.$('fixed').children[2].querySelector('input').value,'Other lead');assert.equal(h.store.get('chat:chat-a').chunk,8000);
+  }finally{await h.close();}
+});
+
+test('an edit made while a chat is still loading is saved once it has loaded',async()=>{
+  const h=await harness();const plainFetch=globalThis.fetch;try{
+    h.store.set('chat:chat-b',structuredClone(h.store.get('chat:chat-a')));
+    let release=null;globalThis.fetch=async(url,options)=>{if(String(url).endsWith('/tts-connections?limit=200') && !release)await new Promise(resolve=>release=resolve);return plainFetch(url,options);};
+    h.state.active='chat-b';h.subscriptions.get('chat.active')();await until(()=>release);
+    h.$('prefetch').value='3';h.$('prefetch').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));
+    assert.match(h.$('saveState').textContent,/Loading this chat/);
+    globalThis.fetch=plainFetch;release();
+    await until(()=>h.store.get('chat:chat-b').prefetch===3);assert.equal(h.$('prefetch').value,'3');
+  }finally{globalThis.fetch=plainFetch;await h.close();}
+});
+
+test('a small screen draws the mixer inside it but keeps the position saved by another device',async()=>{
+  const h=await harness({master:0.4,channels:{},x:2000,y:1500,collapsed:false});try{
+    const mixer=document.querySelector('[data-choir-mixer]');h.$('showMixer').click();
+    assert.ok(parseFloat(mixer.style.left)<=1024 && parseFloat(mixer.style.top)<=768,mixer.style.left+' '+mixer.style.top);
+    setRange(h,mixer.querySelector('[aria-label="Master volume"]'),'0.5');await until(()=>savedMixer(h)?.master===0.5);
+    assert.equal(savedMixer(h).x,2000);assert.equal(savedMixer(h).y,1500);
+    // A drag saves a new position, starting from where the mixer is drawn.
+    const header=mixer.firstChild,left=parseFloat(mixer.style.left);
+    header.dispatchEvent(new h.dom.window.MouseEvent('pointerdown',{bubbles:true,clientX:200,clientY:200}));header.dispatchEvent(new h.dom.window.MouseEvent('pointermove',{bubbles:true,clientX:150,clientY:150}));header.dispatchEvent(new h.dom.window.MouseEvent('pointerup',{bubbles:true}));
+    await until(()=>savedMixer(h)?.x!==2000);assert.equal(savedMixer(h).x,left-50);
+  }finally{await h.close();}
+});
+
+test('deleting a message removes its saved audio',async()=>{
+  const h=await harness();try{
+    await h.plan();await h.play();assert.ok(await recordingFor(h.message.content));
+    h.events.get('MESSAGE_DELETED')({chatId:'chat-a',messageId:h.message.id});
+    let gone=false;for(let i=0;i<100 && !gone;i++){await tick();gone=!(await recordingFor(h.message.content));}
+    assert.ok(gone,'the recording is deleted');
+  }finally{await h.close();}
+});
+
 test('autosave hides the manual save button and exposes a working retry only after storage failure',async()=>{
   const h=await harness();try{
     assert.equal(h.$('save').hidden,true);assert.equal(h.$('save').textContent,'Retry save');
@@ -2579,6 +2641,22 @@ test('an unpatched OpenRouter relay keeps Fish voices model-specific and uses se
  }finally{await h.close();}
 });
 
+test('grouped speech stopped part-way resumes from its saved point instead of starting over',async()=>{
+  const h=await fishGroupingHarness();try{
+    const saved=h.store.get('chat:chat-a');saved.chunk=80;h.store.set('chat:chat-a',saved);await h.reload();
+    h.message.content='At dawn the old gate creaked open, slow and heavy. "Hello there, traveller, you are very late tonight." "Wait for me by the well, then." The gate closed behind them both.';
+    await h.plan();h.state.blockAudio=true;h.$('play').click();
+    await until(()=>voices(h).some(audio=>!audio.paused));await new Promise(resolve=>setTimeout(resolve,60));
+    h.$('stop').click();await new Promise(resolve=>setTimeout(resolve,60));
+    let recording=null;for(let i=0;i<50 && !recording?.signature;i++){await tick();recording=await recordingFor(h.message.content);}
+    assert.ok(recording?.signature,'the recording saved during playback keeps its signature');
+    const groups=recording.segments.length;assert.ok(groups>=2,String(groups));
+    h.state.blockAudio=false;h.store.set('position:chat-a',{messageId:h.message.id,content:h.message.content,passage:3,chunk:0,seconds:0,complete:false});
+    const before=voices(h).length;h.$('play').click();await tick();await until(()=>h.$('status').textContent.includes('Playback finished'));
+    assert.ok(voices(h).length-before<groups,`resumed playback played ${voices(h).length-before} of ${groups} clips`);
+  }finally{h.state.blockAudio=false;await h.close();}
+});
+
 test('optional Fish grouping sends four turns in one request and cached replay makes no new calls',async()=>{
   const h=await fishGroupingHarness();try{
     assert.equal(h.$('batchSpeech').checked,true);await h.plan();await h.play();
@@ -3132,7 +3210,8 @@ test('slow recording commits never gate speech, prefetch or subsequent passages,
   try{
     await h.plan();commits=holdRecordingCommits();h.$('play').click();
     await until(()=>h.audios.length===4 && h.audios.every(audio=>audio.endedAt));
-    assert.equal(h.synthesis.length,4);await until(()=>commits.held.length>=4);
+    // Saves asked for while one is still committing wait and become one save of the latest state.
+    assert.equal(h.synthesis.length,4);await until(()=>commits.held.length>=1);await new Promise(resolve=>setTimeout(resolve,150));assert.ok(commits.held.length<=2,String(commits.held.length));
     commits.restore();commits.release();
     await until(()=>h.$('status').textContent.includes('Playback finished'));
     const saved=await recordingFor(h.message.content);

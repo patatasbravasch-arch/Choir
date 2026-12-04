@@ -8,6 +8,10 @@ import { createPlayedAudioCapture, playedAudioFilename, createWavArchive } from 
 import { characterDeliveryMode, voiceDelivery, normalizeActingIntensity, ACTING_INTENSITY_LEVELS, normalizeMixerColumns, normalizeMixerVolumeLimits } from './delivery.js';
 import { createDrawerNavigation, DRAWER_UI_CSS } from './drawer-ui.js';
 
+// Saves a playback has batched but not written yet, by recording. Reading or deleting a
+// recording waits for them, so a new Play never starts from an older copy (even after the
+// extension reloads) and a deleted message's audio is not written back afterwards.
+const recordingWrites=new Map();
 const CHOIR_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 12a4.16 4.16 0 0 1-5.62 3.89 3.78 3.78 0 0 1-2.38-3.39 3.42 3.42 0 0 1 2.34-3.38l3.79-1.42a2.89 2.89 0 0 0 1.87-2.7 2 2 0 1 0-4 0v14a2 2 0 1 1-4 0"/><path d="M20 2v4"/><path d="M22 4h-4"/></svg>`;
 const ICON_PLAY = `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="currentColor" stroke="none" style="vertical-align:-2px"><polygon points="6 3 20 12 6 21 6 3"/></svg>`;
 const ICON_NEXT = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="2.5"/><path d="m8 7 7 5-7 5z" fill="currentColor" stroke="currentColor" stroke-linejoin="round"/><path d="M17 8v8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`;
@@ -676,6 +680,8 @@ export async function setup(ctx) {
     });
   }
   function recordingStore(operation,key,value) {
+    const queued=['get','begin','delete'].includes(operation) && recordingWrites.get(key);
+    if(queued)return queued.then(()=>recordingStore(operation,key,value));
     // Storage is optional for playback. A suspended IndexedDB request may still
     // finish later, so keep it running while bounding how long the UI waits.
     const pending=accessRecordingStore(operation,key,value);
@@ -760,7 +766,7 @@ export async function setup(ctx) {
   let controller=null, currentAudio=null, finishAudio=null, objectUrl=null;
   const paragraphPrefetchControllers=new Set();
   // Set while a chat's settings load: the editors are empty or stale until then, so nothing may be saved.
-  let chatLoading=false;
+  let chatLoading=false,refusedWhileLoading=false;
   const defaults = () => ({planner:'',connection:'',decisionConnection:'',styleParam:'',defaultAccent:'',apiBase:'/api/v1',chunk:1800,batchSpeech:false,concurrency:1,plannerTokens:8192,
     prefetch:1,normalizeLoudness:true,skipMeta:true,allowLlmFallback:false,injectPlan:'off',sectionButtons:false,paranoidMode:false,connectionMode:'several',enableMixer:false,singleVoices:{},
     extraVoices:'',ignoredTags:'',useStyle:true,auto:false,autoPlan:false,showAutoPlanAction:false,muteNarrator:false,enableSfx:true,enableAmbience:true,enableMusic:false,loopMusic:false,freesoundApiKey:'',npcPolicy:{mode:'llm',route:'',voice:'',voices:[]},fishVoiceSource:'community',plannerMode:'llm',useFastClassifier:false,useJev:false,jevApiKey:'',jevEndpoint:'https://api.typesafe.ai/v1',planBatchChars:3600,planBatchUnits:24,retention:'forever',readAlong:'off',followNarration:false,actingIntensity:0,casts:{},fixed:[
@@ -1172,7 +1178,7 @@ export async function setup(ctx) {
   function pauseBeds(paused){bedsPaused=paused;for(const layer of [...Object.values(beds),...fadingBeds])if(layer?.audio){if(paused)layer.audio.pause();else playBed(layer);}syncPlayedAudio();}
   // Lumiverse's own safe top (--app-interactive-safe-top) is read in pixels through a hidden probe,
   // once and again on resize, so the frequent mixer repositioning never forces a style lookup.
-  let mixerSafeTop=null,mixerSafeTopProbe=null;
+  let mixerSafeTop=null,mixerSafeTopProbe=null,mixerDrawnX=0,mixerDrawnY=0;
   function measureMixerSafeTop(doc,view){
     if(!mixerSafeTopProbe?.isConnected && doc?.body){mixerSafeTopProbe=doc.createElement('div');mixerSafeTopProbe.setAttribute('aria-hidden','true');mixerSafeTopProbe.style.cssText='position:fixed;top:0;left:0;width:0;height:0;visibility:hidden;pointer-events:none;padding-top:var(--app-interactive-safe-top,env(safe-area-inset-top,0px))';doc.body.append(mixerSafeTopProbe);}
     return mixerSafeTop=mixerSafeTopProbe?parseFloat(view.getComputedStyle(mixerSafeTopProbe).paddingTop)||0:0;
@@ -1191,17 +1197,19 @@ export async function setup(ctx) {
     const doc=root?.ownerDocument || (typeof document!=='undefined'?document:null);
     const view=doc?.defaultView || (typeof window!=='undefined'?window:null);
     if(!doc || !view)return;
-    mixerState.x=Math.max(0,Math.min(Number(mixerState.x)||0,Math.max(0,(view?.innerWidth || 1024)-mixer.offsetWidth-10)));
+    // The saved position is shared by every device: a phone draws the mixer inside its own
+    // screen without saving that, so the PC keeps its own spot. Only a drag moves the saved one.
+    mixerDrawnX=Math.max(0,Math.min(Number(mixerState.x)||0,Math.max(0,(view?.innerWidth || 1024)-mixer.offsetWidth-10)));
     const top=mixerSafeTop ?? measureMixerSafeTop(doc,view);
-    mixerState.y=Math.max(top,Math.min(Number(mixerState.y)||0,Math.max(top,(view?.innerHeight || 768)-mixer.offsetHeight-10)));
-    setStyle(mixer,'left',`${mixerState.x}px`);setStyle(mixer,'top',`${mixerState.y}px`);
+    mixerDrawnY=Math.max(top,Math.min(Number(mixerState.y)||0,Math.max(top,(view?.innerHeight || 768)-mixer.offsetHeight-10)));
+    setStyle(mixer,'left',`${mixerDrawnX}px`);setStyle(mixer,'top',`${mixerDrawnY}px`);
     if(mixer.hidden===isEnabled)mixer.hidden = !isEnabled;
     setStyle(mixer,'display',isEnabled ? 'flex' : 'none');
   }
   let suppressMixerClick=false;
   collapse.onclick=event=>{if(suppressMixerClick && event.detail!==0){suppressMixerClick=false;return;}suppressMixerClick=false;mixerState.collapsed=!mixerState.collapsed;positionMixer();persistMixer();};
   let drag;
-  mixerHeader.addEventListener('pointerdown',event=>{suppressMixerClick=false;if(event.button!==0 || (!mixerState.collapsed && event.target.closest('button')))return;drag={x:event.clientX,y:event.clientY,left:mixerState.x,top:mixerState.y,moved:false};(event.target.closest('button') || mixerHeader).setPointerCapture?.(event.pointerId);});
+  mixerHeader.addEventListener('pointerdown',event=>{suppressMixerClick=false;if(event.button!==0 || (!mixerState.collapsed && event.target.closest('button')))return;drag={x:event.clientX,y:event.clientY,left:mixerDrawnX,top:mixerDrawnY,moved:false};(event.target.closest('button') || mixerHeader).setPointerCapture?.(event.pointerId);});
   mixerHeader.addEventListener('pointermove',event=>{if(!drag)return;const dx=event.clientX-drag.x,dy=event.clientY-drag.y;if(!drag.moved && Math.hypot(dx,dy)<5)return;drag.moved=true;mixerState.x=drag.left+dx;mixerState.y=drag.top+dy;positionMixer();});
   const endDrag=()=>{if(drag){suppressMixerClick=drag.moved;drag=null;persistMixer();}};
   mixerHeader.addEventListener('pointerup',endDrag);mixerHeader.addEventListener('pointercancel',endDrag);
@@ -1871,7 +1879,7 @@ export async function setup(ctx) {
     if(disposed || !config)return false;
     // Settings belong to a chat; without one, say so instead of silently dropping the edit.
     if(!chatId){saveState('Open a chat to save settings',true);return false;}
-    if(chatLoading){saveState('Loading this chat… changes are not saved yet',true);return false;}
+    if(chatLoading){refusedWhileLoading=true;saveState('Loading this chat… changes are not saved yet',true);return false;}
     const candidate=capture();let castConflict=false;
     try{
       const names=new Set();
@@ -2893,8 +2901,11 @@ export async function setup(ctx) {
   }
   async function save() {
     if(!chatId)throw new Error('Open a chat first.');
-    const updated=capture();validateSettings(updated);config=updated;
-    await flushSettings();await persistConfig(chatId,config,true);saveState('Settings saved');
+    const targetChat=chatId,updated=capture();validateSettings(updated);config=updated;
+    await flushSettings();
+    // Another chat opened meanwhile: this chat's cast must not be written under it.
+    if(chatId!==targetChat || chatLoading || disposed)return;
+    await persistConfig(targetChat,config,true);saveState('Settings saved');
     if(planSource)await restoreSavedPlan(planSource.messageId);
     status('Cast and audio retention saved. Saved attribution reused; changed voices generate only affected audio.');
   }
@@ -2970,10 +2981,12 @@ export async function setup(ctx) {
     closeDefaultEditor?.();
     cancelAutoReplies();stop(false);clearPlan();clearTtsRequestLog();transcriptCache.clear();
     try{await flushSettings();}catch(error){status(`Previous chat settings could not be saved: ${error.message}. Return to that chat to retry.`,true);}
-    if(pendingSettings)unsavedSettings.set(pendingSettings.chatId,pendingSettings);
+    // Only the preferences this edit really changed go with it: the others may have been changed
+    // elsewhere since, and an old copy must not overwrite them (a default accent, the retention).
+    if(pendingSettings)unsavedSettings.set(pendingSettings.chatId,{...pendingSettings,preferenceChanges:Object.fromEntries(Object.entries(preferenceSnapshot(pendingSettings.value)).filter(([name,value])=>JSON.stringify(value)!==JSON.stringify(preferenceBaseline[name])))});
     if(disposed || version!==loadVersion)return;
     for(const close of [...openVoicePickers])close();
-    chatId=id;chatLoading=true;scheduledSettings=null;
+    chatId=id;chatLoading=true;refusedWhileLoading=false;scheduledSettings=null;
     activeCharacterCard=null;activePersonaName='';activeCardKey='';
     pendingSettings=null;
     castRows=[];npcRows=[];$('fixed').replaceChildren();$('npcs').replaceChildren();
@@ -3006,9 +3019,11 @@ export async function setup(ctx) {
       const persona=config.fixed.some(actor=>['persona','user','you',normalizeName(profile?.name)].filter(Boolean).includes(normalizeName(actor.speaker)));
       config.fixed=[baseline[0],...(persona?[]:[baseline[1]]),...config.fixed];
     }
-    if(unsaved)config=normalizeSavedSettings(structuredClone(unsaved.value));
+    if(unsaved){const current=preferenceSnapshot(config);config=normalizeSavedSettings(structuredClone(unsaved.value));Object.assign(config,current,structuredClone(unsaved.preferenceChanges || {}));}
     setFields();
     try{await loadProviders();}finally{if(version===loadVersion)chatLoading=false;}
+    // An edit made while the chat loaded still shows in its field; it is saved now instead of lost.
+    if(version===loadVersion && refusedWhileLoading){refusedWhileLoading=false;queueMicrotask(()=>{if(!disposed && version===loadVersion && !chatLoading)scheduleSettingsSave();});}
     if(version!==loadVersion || disposed)return;
     await refreshLeadNames(Boolean(saved));
     if(version!==loadVersion || disposed)return;
@@ -3017,7 +3032,7 @@ export async function setup(ctx) {
     if(version!==loadVersion || disposed)return;
     if(previous)await restoreSavedPlan(previous);
     if(version!==loadVersion || disposed)return;
-    if(unsaved){unsavedSettings.delete(id);pendingSettings={...unsaved,edit:++settingsEdit};saveState('Save failed · Retry save',true);}
+    if(unsaved){unsavedSettings.delete(id);pendingSettings={...unsaved,value:structuredClone(config),edit:++settingsEdit};saveState('Save failed · Retry save',true);}
     else saveState(saved?'Saved settings restored':capturedDefaults?'Default setup loaded':preferences?'Connection preferences restored':'Changes save automatically');
     $('defaultStatus').textContent='';
     refreshDefaultControls();
@@ -3107,6 +3122,9 @@ export async function setup(ctx) {
     renderTtsInspector();
     renderMixer();void refreshCacheStatus();refreshSectionControls();
   }
+  // During playback every new clip would read the whole recording back; once a second is enough.
+  let cacheStatusTimer=null;
+  function scheduleCacheStatus(){if(cacheStatusTimer)return;cacheStatusTimer=setTimeout(()=>{cacheStatusTimer=null;if(!disposed)void refreshCacheStatus().catch(()=>{});},1000);}
   async function refreshCacheStatus(){
     if(!planSource)return;
     const source=planSource,segments=plan.segments,snapshot=capture();
@@ -3982,7 +4000,7 @@ export async function setup(ctx) {
   const LOOKAHEAD_SECONDS=45;
   // How long speech waits for a sound effect that is still downloading.
   const SFX_WAIT_MS=1000;
-  function createStreamingPlayer(snapshot,source,cached,ctrl,token,{pruneStale=false,retain=[],mix=null,fullMessage=false}={}) {
+  function createStreamingPlayer(snapshot,source,cached,ctrl,token,{pruneStale=false,retain=[],mix=null,fullMessage=false,signature=cached?.signature}={}) {
     const recordingMetadata={createdAt:cached?.createdAt ?? Date.now(),...(cached?.expiresAt===null || Number.isFinite(cached?.expiresAt)?{expiresAt:cached.expiresAt}:{}),recordingState:cached?.recordingState,fullMessage};
     const segments=[];
     const warnings=new Set();
@@ -4057,11 +4075,21 @@ export async function setup(ctx) {
       for(const key of previousPassageKeys())keep.add(key);
       for(const key of Object.keys(passages))if(!keep.has(key))delete passages[key];
     };
+    // Each save writes the whole recording, music included. One runs at a time; saves asked for
+    // meanwhile become a single later save of the latest state, instead of one full rewrite per
+    // clip. The signature goes with every save, so a stopped playback can resume (grouped speech
+    // checks it).
+    let saving=null,saveAgain=false;
     const persist=()=>{
-      const value={...recordingMetadata,content:source.content,transcript:source.transcript,segments:[...segments],blobs:[...blobs],speechTexts:segments.map(segment=>recordingSpeechText(segment,snapshot)),passages:{...passages},passageKeys:isDoneAdding?savedPassageKeys():(cached?.passageKeys || []),playedAudio:savedPlayedAudio,sfxPlacement:SFX_PLACEMENT_VERSION,retention:snapshot.retention};
-      // Submit in order, but do not make synthesis or audible playback wait for
-      // disk commits. IndexedDB orders these read/write transactions itself.
-      const saving=recordingStore('put',recordingKey(source.chatId,source.messageId),value).catch(error=>{saveError=error.message;});
+      if(saving){saveAgain=true;return saveQueue;}
+      const write=()=>{
+        const value={...recordingMetadata,content:source.content,transcript:source.transcript,...(signature?{signature}:{}),segments:[...segments],blobs:[...blobs],speechTexts:segments.map(segment=>recordingSpeechText(segment,snapshot)),passages:{...passages},passageKeys:isDoneAdding?savedPassageKeys():(cached?.passageKeys || []),playedAudio:savedPlayedAudio,sfxPlacement:SFX_PLACEMENT_VERSION,retention:snapshot.retention};
+        return recordingStore('put',recordingKey(source.chatId,source.messageId),value).catch(error=>{saveError=error.message;});
+      };
+      // Synthesis and audible playback never wait for disk commits.
+      saving=(async()=>{do{saveAgain=false;await write();}while(saveAgain);})().finally(()=>{saving=null;});
+      const storeKey=recordingKey(source.chatId,source.messageId),written=saving.then(()=>{},()=>{});
+      recordingWrites.set(storeKey,written);void written.then(()=>{if(recordingWrites.get(storeKey)===written)recordingWrites.delete(storeKey);});
       saveQueue=Promise.all([saveQueue,saving]).then(()=>{});
       return saveQueue;
     };
@@ -4188,7 +4216,7 @@ export async function setup(ctx) {
             if(!seg.kind)shareSpeech(seg,snapshot,blob);
             preparePlayback(blob,seg,snapshot);
             void persist();
-            void refreshCacheStatus().catch(()=>{});
+            scheduleCacheStatus();
             resolvers.get(idx)({blob});
           } catch(error) {
             rejectFlight?.(error);
@@ -4361,7 +4389,8 @@ export async function setup(ctx) {
     setBusy(true);
     try {
       const mix=fullPlayback && !source.resume?beginPlayedAudio():null;
-      const player=createStreamingPlayer(snapshot,source,cached,ctrl,token,{pruneStale:fullPlayback,retain,mix,fullMessage:fullPlayback});
+      // A clip played alone keeps the whole message's signature in the saved recording.
+      const player=createStreamingPlayer(snapshot,source,cached,ctrl,token,{pruneStale:fullPlayback,retain,mix,fullMessage:fullPlayback,signature:fullPlayback?signature:cached?.signature});
       player.push(segments);
       player.finish();
       const {blobs,warnings,passages,passageKeys,playedAudio,recordingMetadata}=await player.playbackPromise;
@@ -5015,6 +5044,9 @@ export async function setup(ctx) {
       if(event==='MESSAGE_DELETED' && id && chatId && typeof ctx.settings.remove==='function'){
         const targetChat=chatId;void planKey(targetChat,id).then(key=>ctx.settings.remove(key)).catch(()=>{});
       }
+      // Its audio too: a recording can hold a whole played mix, and nothing can reach it once the
+      // message is gone, so it would fill a phone's storage until retention expired it, or never.
+      if(event==='MESSAGE_DELETED' && id && chatId)void recordingStore('delete',recordingKey(chatId,id)).then(()=>refreshMessageDownloads()).catch(()=>{});
       renderMessages();
     }));
   }
