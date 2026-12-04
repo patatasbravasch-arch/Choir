@@ -1,4 +1,4 @@
-import { musicMp3Header, injectionPrompt, stripInjectedPlan, parseCastRows, backendRequestKind, cardAnalysisRoles, reconcileCastDuplicates, castIdentityResolver, validateCastConfig, validatePlan, npcCastActor, parsePlanJson, resolvePlanReferences, castReply, speechSourceUnits, normalizeName, unisonSpeakers, fastClassifyPlan, resolvePlannerMode, soundCuePrompt, parseSoundCues, rankMusic, MUSIC_GENRES, skipCheckPrompt, parseSkipRows, skippedLines, DELIVERY_CONTEXT_RULES } from './core.js';
+import { musicMp3Header, injectionPrompt, stripInjectedPlan, skipRulePrompt, parseSkipRules, parseCastRows, backendRequestKind, cardAnalysisRoles, reconcileCastDuplicates, castIdentityResolver, validateCastConfig, validatePlan, npcCastActor, parsePlanJson, resolvePlanReferences, castReply, speechSourceUnits, normalizeName, unisonSpeakers, fastClassifyPlan, resolvePlannerMode, soundCuePrompt, parseSoundCues, rankMusic, MUSIC_GENRES, skipCheckPrompt, parseSkipRows, skippedLines, DELIVERY_CONTEXT_RULES } from './core.js';
 
 async function jevPost(url, headers, payload, signal) {
   signal?.throwIfAborted();
@@ -992,7 +992,8 @@ spindle.onFrontendMessage((message, userId, frontendSessionId) => {
     if (message.action === 'injectContext') {
       if (typeof input.chatId !== 'string' || !input.chatId) throw new Error('Choose a chat for planning inside the reply.');
       const cast = Array.isArray(input.cast) ? input.cast.filter(name => typeof name === 'string' && name.trim()).map(name => name.trim().slice(0, 100)).slice(0, 40) : [];
-      const info = { delivery: ['auto', 'macro'].includes(input.delivery) ? input.delivery : 'off', cast, sfx: input.sfx === true, ambience: input.ambience === true, skip: input.skip !== false, language: input.language !== false };
+      const skipTags = Array.isArray(input.skipTags) ? input.skipTags.filter(tag => typeof tag === 'string' && /^[a-z][\w:-]*$/.test(tag)).slice(0, 40) : [];
+      const info = { delivery: ['auto', 'macro'].includes(input.delivery) ? input.delivery : 'off', cast, sfx: input.sfx === true, ambience: input.ambience === true, skip: input.skip !== false, language: input.language !== false, skipTags };
       // Chat loads report Off too; a chat that never used the feature needs no file written.
       const saved = await loadInjectContext(userId, input.chatId);
       remember(injectContexts, injectContextKey(userId,input.chatId), info);if (userId) remember(injectUsers, input.chatId, userId);
@@ -1223,6 +1224,20 @@ spindle.onFrontendMessage((message, userId, frontendSessionId) => {
         if((labels=parseSkipRows(content,lines.length)))break;
       }
       send({result:{skip:skippedLines(lines,labels)}});return;
+    }
+    if (message.action === 'skipRules') {
+      // Find with LLM (Custom skip rules): one Planner call over what the current rules still leave.
+      const text=(value,limit)=>Array.from(String(value ?? '')).slice(0,limit).join('');
+      const survey={tags:(Array.isArray(input.tags)?input.tags:[]).slice(0,40).map(tag=>({name:text(tag?.name,80),count:Math.max(1,Math.min(999,Number(tag?.count) || 1)),sample:text(tag?.sample,160)})).filter(tag=>tag.name),
+        lines:(Array.isArray(input.lines)?input.lines:[]).slice(0,60).map(line=>text(line,160)).filter(Boolean)};
+      const connection=input.connectionId?await spindle.connections.get(input.connectionId,userId):(await spindle.connections.list(userId)).find(profile=>profile.is_default);
+      if(controller.signal.aborted)return;
+      if(!connection?.model)throw new Error('Select a Planner LLM connection to find skip rules.');
+      progress({stage:'Finding skip rules',provider:connection.provider,model:connection.model});
+      const content=(await generateRaw({choirPurpose:'Skip rule finder',type:'raw',userId,model:connection.model,connection_id:connection.id,messages:skipRulePrompt(survey),
+        ...textGenerationOptions(connection,{max_tokens:2048,temperature:0}),signal:controller.signal})).content;
+      if(controller.signal.aborted)return;
+      send({result:{rules:parseSkipRules(content)}});return;
     }
     if (message.action === 'sfx') {
       const segments=Array.isArray(input.segments)?input.segments.filter(segment=>typeof segment?.text==='string' && segment.text.trim()):[];

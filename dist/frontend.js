@@ -131,14 +131,16 @@ function apiErrorMessage(raw,status) {
 // Names a backend action in timeout messages. Speech synthesis goes straight to
 // Lumiverse, so no backend action is a TTS request.
 function backendRequestKind(action) {
-  return ['plan','planJev','planWithJev','testPlanner','skipCheck','cardCast'].includes(action)?'Planner'
+  return ['plan','planJev','planWithJev','testPlanner','skipCheck','skipRules','cardCast'].includes(action)?'Planner'
     : ['sfx','freesound','freesoundPreview'].includes(action)?'Sound effect'
     : ['music','musicAudio'].includes(action)?'Music'
     : action==='searchVoices'?'Voice search':'Choir';
 }
 
+// Some presets write braille or Hangul blanks for spaces: "Vic⠀Havoc" is still Vic Havoc.
+const BLANK_SPACES=/[⠀ㅤᅟᅠﾠ]/g;
 function normalizeName(value) {
-  return String(value || '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+  return String(value || '').normalize('NFKC').replace(BLANK_SPACES, ' ').trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
 const roleNames=new Set(['narrator','persona','user','you','character','npc','unknown','the','a','an','guard','captain','doctor','dr','sir','lady','lord','man','woman','soldier','waiter','bartender']);
@@ -569,10 +571,13 @@ function transcriptFromMessage(value, ignoredTags=[]) {
   // Remove complete metadata panels before unwrapping ordinary story markup.
   // Some presets write blank characters (braille blank, Hangul fillers) in place
   // of spaces. They are spaces to a listener and to text search, not to TTS.
-  let text=String(value || '').replace(/\r\n/g,'\n').replace(/\r/g,'\n').replace(/[⠀ㅤᅟᅠﾠ]/g,' ').replace(/<!--[\s\S]*?(?:-->|$)/g,' ');
-  text=withoutSkippedText(text,ignoredTags);
+  // Choir's own note goes whole: a row copying "<!-- HTML_START -->" must not end it early and leave its other rows to be read.
+  let text=withoutChoirNotes(String(value || '').replace(/\r\n/g,'\n').replace(/\r/g,'\n').replace(/[⠀ㅤᅟᅠﾠ]/g,' '),' ').replace(/<!--[\s\S]*?(?:-->|$)/g,' ');
+  // Whole blocks go before text markers. A rule such as sola_hud is a tag and a marker; as a marker
+  // it would first remove only the line holding <sola_hud …>, and the rest of the block would be read.
   const ranges=speechMarkupRanges(text,ignoredTags);
   for(const [start,end] of ranges.reverse())text=text.slice(0,start)+' '+text.slice(end);
+  text=withoutSkippedText(text,ignoredTags);
 
     const hudKeys = 'Time|Date|Location|Place|Setting|Costume|Outfit|Clothing|Posture|Position|' +
     'Nearby(?:[ \t]+Races?)?|Races?|Health|HP|MP|SP|Stamina|Mana|Stats?|Status|State|' +
@@ -1750,6 +1755,87 @@ function withoutLines(transcript, skip) {
     .join('\n').replace(/\n\s*\n/g,'\n\n').trim();
 }
 
+// "Find with LLM" under Custom skip rules. The Planner sees what the current rules still leave in
+// the latest replies: the tagged blocks outside skipped ones, each with a sample of its text, and
+// the lines that do not read like story. It answers with rules; the user picks which to add.
+const PLAIN_TAGS=new Set(['a','b','i','u','s','em','strong','small','big','span','p','div','br','hr','img','font','sup','sub','code','pre','q','blockquote','ul','ol','li','center','mark','del','ins','h1','h2','h3','h4','h5','h6']);
+const EMPTY_TAGS=new Set(['area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr']);
+const tagAttribute=(tag,name)=>{const found=new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`,'i').exec(tag);return (found?.[1] ?? found?.[2] ?? '').trim();};
+function skipRuleSurvey(replies, ignoredTags='', names=[]) {
+  const ignored=new Set(ignoredTagNames(ignoredTags)),tags=new Map(),lines=new Map();
+  for(const reply of replies.map(value=>String(value || ''))){
+    const text=withoutChoirNotes(reply.replace(/\r\n?/g,'\n').replace(BLANK_SPACES,' '),' ').replace(/<!--[\s\S]*?(?:-->|$)/g,' ');
+    const skipped=speechMarkupRanges(text,ignoredTags),inside=at=>skipped.some(([start,end])=>at>=start && at<end);
+    const open=[];
+    for(const match of text.matchAll(/<\/?([a-z][\w:-]*)\b(?:"[^"]*"|'[^']*'|[^'">])*>/gi)){
+      const name=match[1].toLowerCase();
+      if(!match[0].startsWith('</')){
+        // A plain tag counts only with a class or id: <div class="status-panel"> is the rule .status-panel.
+        const className=tagAttribute(match[0],'class').split(/\s+/)[0],idName=tagAttribute(match[0],'id');
+        const key=!PLAIN_TAGS.has(name)?name:/^[\w:-]+$/.test(className)?'.'+className.toLowerCase():/^[\w:-]+$/.test(idName)?'#'+idName.toLowerCase():'';
+        if(!EMPTY_TAGS.has(name) && !/\/\s*>$/.test(match[0]))open.push({name,key,at:match.index,from:match.index+match[0].length});
+        continue;
+      }
+      const index=open.findLastIndex(entry=>entry.name===name);if(index<0)continue;
+      const entry=open[index];open.length=index;
+      if(!entry.key || ignored.has(entry.key) || inside(entry.at))continue;
+      const sample=text.slice(entry.from,match.index).replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim();
+      const depth=open.filter(parent=>parent.key).length,seen=tags.get(entry.key) || {name:entry.key,count:0,sample:'',depth,order:tags.size};
+      seen.count++;if(!seen.sample && sample)seen.sample=Array.from(sample).slice(0,120).join('');
+      seen.depth=Math.min(seen.depth,depth);tags.set(entry.key,seen);
+    }
+    for(const line of transcriptLines(transcriptFromMessage(reply,ignoredTags)))if(!storyLikeLine(line,names)){
+      const key=Array.from(line).slice(0,120).join('');lines.set(key,(lines.get(key) || 0)+1);
+    }
+  }
+  // Outer blocks first: one rule for a panel beats one for each of its parts.
+  return {tags:[...tags.values()].sort((a,b)=>a.depth-b.depth || a.order-b.order).slice(0,40).map(({name,count,sample})=>({name,count,sample})),lines:[...lines.keys()].slice(0,60)};
+}
+
+const SKIP_RULE_SYSTEM = `You set up an audiobook reader for AI roleplay replies. It reads only the STORY: narration, dialogue, and the thoughts, texts or letters of characters inside the scene. Everything else should be skipped: trackers, status panels, HUDs, stat blocks, scene headers, menus and choice lists for the user, check-ins, monitors, planning or continuity notes, notes to the reader.
+
+You get the tags found in recent replies, each with how often it appeared and a sample of its text, and the lines the reader still reads that may not be story.
+Answer one rule per line, nothing else:
+TAG|tag name|why it is not story
+TEXT|marker|why it is not story
+A TAG rule skips every block in that tag, or with that .class or #id. Name a tag only when its sample is not story; tags that wrap dialogue or narration, such as speech styling, are story.
+A TEXT rule skips every line containing the marker. Use a fixed label that only non-story lines contain, such as "Active Pressures:" or "[POV]": at least 3 characters, no commas.
+Prefer one TAG rule over many TEXT rules for lines inside the same block. Answer NONE when everything left is story.`;
+
+function skipRulePrompt(survey) {
+  const tags=(survey?.tags || []).map(tag=>`${/^[.#]/.test(tag.name)?tag.name:`<${tag.name}>`} ×${tag.count}: ${tag.sample || '(no text)'}`).join('\n') || 'none';
+  const lines=(survey?.lines || []).join('\n') || 'none';
+  return [{role:'system',content:SKIP_RULE_SYSTEM},{role:'user',content:`Tags:\n${tags}\n\nLines:\n${lines}`}];
+}
+
+// Rows the Planner answered. Custom skip rules split on spaces and commas, so a TEXT marker
+// loses its spaces (text matching ignores them anyway) and one with a comma is dropped.
+function parseSkipRules(text) {
+  const rules=new Map();
+  for(const line of String(text || '').split('\n')){
+    const [kind='',value='',...why]=line.trim().replace(/^[-*•\d.)\s]+(?=TAG|TEXT)/i,'').split('|').map(part=>part.trim());
+    let rule='';
+    if(/^TAG$/i.test(kind)){const name=value.replace(/^<\/?|\/?>$/g,'').toLowerCase();if(/^(?:[a-z][\w:-]*|[.#][\w:-]+)$/.test(name))rule=name;}
+    else if(/^TEXT$/i.test(kind)){const marker=value.replace(/^["“'‘`]+|["”'’`]+$/g,'').replace(/\s+/g,'');if([...marker].length>=3 && !/[,;]/.test(marker))rule=marker;}
+    if(rule && !rules.has(rule.toLowerCase()) && rules.size<20)rules.set(rule.toLowerCase(),{kind:kind.toUpperCase(),rule,reason:why.join(' | ').slice(0,160)});
+  }
+  return [...rules.values()];
+}
+
+// What adding one rule removes from the replies, and which of those lines read like story.
+function skipRuleEffect(replies, ignoredTags, rule, names=[]) {
+  const removed=[],story=[],withRule=[String(ignoredTags || '').trim(),rule].filter(Boolean).join(', ');
+  for(const reply of replies){
+    const left=new Map();
+    for(const line of transcriptLines(transcriptFromMessage(reply,withRule)))left.set(line,(left.get(line) || 0)+1);
+    for(const line of transcriptLines(transcriptFromMessage(reply,ignoredTags))){
+      if(left.get(line)){left.set(line,left.get(line)-1);continue;}
+      removed.push(line);if(storyLikeLine(line,names))story.push(line);
+    }
+  }
+  return {removed,story};
+}
+
 function resolvePlannerMode(config = {}) {
   if (['llm', 'jev', 'heuristic'].includes(config.plannerMode)) return config.plannerMode;
   if (config.useJev) return 'jev';
@@ -2252,15 +2338,38 @@ function applySoundCues(segments, {cues=[], ambience=[], music=[]}={}) {
 // SFX|search words|exact words from the reply
 // AMB|search words|exact words from the reply
 // -->
-const INJECT_BLOCK=/<!--\s*choir\b([\s\S]*?)-->/gi;
-// A reply still streaming may hold an unclosed block.
-const INJECT_TAIL=/<!--\s*choir\b(?![\s\S]*-->)[\s\S]*$/i;
+// A block ends at the first --> that does not close a comment copied into one of its rows:
+// models copy marker lines such as "<!-- HTML_START -->" into SKIP rows. A reply still
+// streaming may hold an unclosed block, which runs to the end.
+const INJECT_OPEN=/<!--[\s⠀ㅤᅟᅠﾠ]*choir\b/gi;
+function choirNotes(text) {
+  const notes=[];INJECT_OPEN.lastIndex=0;let open;
+  while((open=INJECT_OPEN.exec(text))){
+    const from=INJECT_OPEN.lastIndex;let at=from,close;
+    for(;;){
+      close=text.indexOf('-->',at);const inner=text.indexOf('<!--',at);
+      if(close<0 || inner<0 || inner>close)break;
+      // A comment opened and closed on one row belongs to that row; one left open is plain text.
+      const rowEnd=text.indexOf('\n',inner);
+      at=rowEnd<0 || close<rowEnd?close+3:inner+4;
+    }
+    const end=close<0?text.length:close+3;
+    notes.push({start:open.index,end,body:text.slice(from,close<0?text.length:close),closed:close>=0});
+    INJECT_OPEN.lastIndex=end;
+  }
+  return notes;
+}
+function withoutChoirNotes(text,gap) {
+  let kept='',from=0;
+  for(const note of choirNotes(text)){kept+=text.slice(from,note.start)+gap;from=note.end;}
+  return kept+text.slice(from);
+}
 
 function readInjectedPlan(content) {
-  const body=[...String(content || '').matchAll(INJECT_BLOCK)].at(-1)?.[1];
+  const body=choirNotes(String(content || '')).filter(note=>note.closed).at(-1)?.body;
   if(body===undefined)return null;
   const quotes=new Map(),npcs=[],sfx=[],ambience=[],skip=[];let language='';
-  for(const line of body.split(/\r?\n/)){
+  for(const line of body.replace(BLANK_SPACES,' ').split(/\r?\n/)){
     const parts=line.trim().replace(/^[-* ]+/,'').split('|').map(part=>part.trim());
     const tag=(parts[0] || '').toUpperCase();
     // Models sometimes fold a new speaker into its quote: Q9|NPC|Name|gender|age|tone.
@@ -2279,7 +2388,7 @@ function readInjectedPlan(content) {
 }
 
 function stripInjectedPlan(content) {
-  return String(content || '').replace(INJECT_BLOCK,'').replace(INJECT_TAIL,'').trimEnd();
+  return withoutChoirNotes(String(content || ''),'').trimEnd();
 }
 
 // The block names quotes by order; Choir's planner rows name dialogue units.
@@ -2387,14 +2496,16 @@ function injectedSkipLines(lines, plan, names=[]) {
 
 // Sent with every roleplay generation, so it asks only for rows Choir will use: SKIP when
 // non-story lines are skipped, LANG when a Fish community voice may be chosen by language.
-function injectionPrompt({cast=[], sfx=false, ambience=false, skip=true, language=true}={}) {
+function injectionPrompt({cast=[], sfx=false, ambience=false, skip=true, language=true, skipTags=[]}={}) {
   const mark=pipeMark(cast);
+  // Blocks the reader's own skip rules remove need no SKIP rows: a tracker can hold a hundred lines.
+  const skipped=(Array.isArray(skipTags)?skipTags:[]).filter(tag=>typeof tag==='string' && /^[a-z][\w:-]*$/.test(tag)).slice(0,40);
   const sounds=[
     sfx?'SFX|1 to 3 English search words naming the sound|2 to 6 exact consecutive words from your reply where it happens (at most 4, only clearly audible sounds that happen now: doors, steps, impacts, weather; never voices, music or silent gestures such as hands in pockets or a nod)':'',
     ambience?'AMB|1 to 3 English search words for a sustained background, never music or singing|2 to 6 exact words where the scene settles there (at most 2)':''
   ].filter(Boolean);
   return [
-    '[Choir audio casting: write your reply exactly as usual, then append this hidden block as the very last thing, with nothing after it. Never mention it in the story.]',
+    '[Choir audio casting: write your reply exactly as usual, then append this hidden block as the very last thing, with nothing after it. Never mention it in the story, and never write <!-- or --> inside it.]',
     '<!--choir',
     'Q1|Speaker|delivery|first words',
     'NPC|Name|gender|age and tone',
@@ -2403,7 +2514,7 @@ function injectionPrompt({cast=[], sfx=false, ambience=false, skip=true, languag
     ...sounds,
     '-->',
     'One Q row per quoted passage of dialogue in your reply, in order (Q1 is the first "…" quote); first words are the first 3 words inside its quotation marks, copied exactly. Speaker is the exact name of who says it aloud; use NOT_SPOKEN for quoted words nobody says aloud (terms, signs, written text, remembered speech). Cast: '+(cast.length?cast.map(name=>castField(name,mark)).join(', '):'none listed')+'.'+(cast.some(name=>String(name).includes('|'))?` (${mark} is part of a name; copy it exactly, never as |.)`:''),
-    ...(skip?['For each line of your reply that is not story to be read aloud (status or tracker lines, stat lists, headers, menus, notes to the reader), add SKIP|its first 4 words, copied exactly. Narration and dialogue are never SKIP. Write no SKIP rows when every line is story.']:[]),
+    ...(skip?['For each line of plain text in your reply that is not story to be read aloud (status or tracker lines, stat lists, headers, menus, notes to the reader), add SKIP|its first 4 words, copied exactly. Narration and dialogue are never SKIP. Copy words, never markup: a line that is only HTML or XML tags, a comment, code or JSON needs no SKIP row, since Choir removes markup itself.'+(skipped.length?' Choir already skips everything inside '+skipped.map(tag=>'<'+tag+'>').join(', ')+': write no SKIP rows for lines there.':'')+' Write no SKIP rows when every line is story.']:[]),
     'For each speaker not in the cast, add one separate NPC row: NPC|Name|female, male or neutral|young, middle-aged or old and 1 to 3 tone words. Their Q rows use just the name.',
     ...(language?['LANG is the ISO 639-1 code of the language your reply is written in (en, fr, ja…).']:[]),
     'delivery is 2 to 6 words of tone for that line, restrained unless the scene clearly calls for more, e.g. "warm, slightly amused" or "quiet, tense".'
@@ -4072,6 +4183,11 @@ export async function setup(ctx) {
     .ensemble-tts .et-task-panel{min-width:0;padding:2px 0 12px}
     .ensemble-tts .et-task-panel[hidden]{display:none!important}
     .ensemble-tts .et-task-panel>.et-hint{margin:10px 0 14px;line-height:1.5}
+    .ensemble-tts .et-skip-suggestions{border:0;margin:6px 0;padding:0;display:grid;gap:8px;min-width:0}
+    .ensemble-tts .et-skip-suggestions>legend{padding:0;margin-bottom:4px;font-size:.85em;font-weight:600}
+    .ensemble-tts .et-skip-rule{align-items:flex-start}.ensemble-tts .et-skip-rule>input{margin-top:3px;flex:none}
+    .ensemble-tts .et-skip-rule small{display:block;opacity:.85}.ensemble-tts .et-skip-rule small.et-error{opacity:1}
+    .ensemble-tts .et-skip-status:empty{margin:0}
     .ensemble-tts .et-task-panel h3{font-size:1em}
     .ensemble-tts .et-task-panel>label{display:flex;flex-direction:column;gap:6px;margin:12px 0}
     .ensemble-tts .et-task-panel>.et-row{margin:12px 0}
@@ -4178,6 +4294,10 @@ export async function setup(ctx) {
       <label>Custom skip rules<textarea data-et="ignoredTags" rows="2" placeholder="summary, .status-panel, #phone-panel" aria-label="Skip tags and blocks"></textarea></label>
       <small>Tags, classes, IDs or text markers, separated by commas or spaces.</small>
       <div class="et-more"><button type="button" class="et-more-toggle" aria-expanded="false">Examples</button><small hidden>&lt;summary&gt;, .status-panel or #phone-panel skip that block and everything inside it. Any other text, such as [POV], a word in CAPITALS like GABI_MONITOR_START or {"mode":"scene-monitor", skips every line that contains it.</small></div>
+      <div class="et-row"><button type="button" data-et="findSkipRules" class="et-btn-subtle">Find with LLM</button></div>
+      <small>Asks the Planner LLM what in your last 6 replies is not story. One call; you choose which rules to add.</small>
+      <p data-et="skipRuleStatus" role="status" class="et-hint et-skip-status"></p>
+      <fieldset data-et="skipSuggestions" class="et-skip-suggestions" hidden><legend>Suggested skip rules</legend><div data-et="skipSuggestionList"></div><div class="et-row"><button type="button" data-et="addSkipRules" class="et-btn-subtle">Add selected rules</button></div></fieldset>
       <label class="et-check"><input data-et="skipMeta" type="checkbox" checked> Skip non-story blocks</label>
       <div class="et-row"><button data-et="previewReading" class="et-btn-subtle">Preview text to read</button></div>
       <small>Shows the latest reply after these filters. No LLM call.</small>
@@ -5615,7 +5735,9 @@ export async function setup(ctx) {
     const context={chatId:targetChat,delivery:resolvePlannerMode(value)!=='heuristic'?injectDelivery(value):'off',cast,
       sfx:Boolean(key) && value.enableSfx!==false,ambience:Boolean(key) && value.enableAmbience!==false,
       // Rows Choir would ignore are not requested on every generation.
-      skip:value.skipMeta!==false,language:Object.values(casting(value).communityRoutes || {}).some(Boolean)};
+      skip:value.skipMeta!==false,language:Object.values(casting(value).communityRoutes || {}).some(Boolean),
+      // Blocks the reader's own tag rules remove need no SKIP rows from the roleplay model.
+      skipTags:value.skipMeta!==false?ignoredTagNames(value.ignoredTags).filter(name=>/^[a-z][\w:-]*$/.test(name)).slice(0,40):[]};
     const signature=JSON.stringify(context),sent=sentInjectContexts.get(targetChat);
     // Unforced, a chat never synced from this page skips Off (nothing to undo). On chat load the
     // sync is forced, so an Off chosen elsewhere replaces the backend's saved Automatic.
@@ -6773,6 +6895,7 @@ export async function setup(ctx) {
     return loading;
   }
   async function switchChat(force=false) {
+    hideSkipRules();
     const id=ctx.getActiveChat().chatId;
     if(!force && id===chatId && config)return;
     // Capture the old chat before awaiting its save; a later navigation must win.
@@ -8744,6 +8867,62 @@ export async function setup(ctx) {
     await prepare(latest.id,false,undefined,Boolean(alreadyPlanned));
   }
   $('latest').onclick=()=>run(planLatest);
+  // Find with LLM (Custom skip rules): the Planner suggests rules from the latest replies. Each one is
+  // tried on those replies first: a rule that removes nothing is dropped, and one that would also
+  // remove lines reading like story starts unticked. Nothing is added until the user chooses.
+  let skipRuleSearch=null;
+  // A live region is announced reliably only while it stays in the page: an empty one is kept, not hidden.
+  const showSkipRuleStatus=(text,error=false)=>{const note=$('skipRuleStatus');note.textContent=text;note.classList.toggle('et-error',error);};
+  function hideSkipRules(){skipRuleSearch?.abort();skipRuleSearch=null;$('findSkipRules').disabled=false;$('skipSuggestions').hidden=true;$('skipSuggestionList').replaceChildren();showSkipRuleStatus('');}
+  const quoted=lines=>`“${Array.from(lines[0]).slice(0,90).join('')}${Array.from(lines[0]).length>90?'…':''}”`;
+  $('findSkipRules').onclick=async()=>{
+    hideSkipRules();
+    const search=skipRuleSearch=new AbortController(),targetChat=chatId,button=$('findSkipRules');
+    const replies=disposed || !targetChat?[]:ctx.messages.getRecent(200).filter(v=>!v.is_user && !v.extra?.is_system).slice(-6).map(v=>ctx.messages.getContent(v.id) ?? v.content).filter(Boolean);
+    if(!replies.length){showSkipRuleStatus('Open a chat with an assistant reply first.');return;}
+    const names=castNames(),survey=skipRuleSurvey(replies,$('ignoredTags').value,names);
+    if(!survey.tags.length && !survey.lines.length){showSkipRuleStatus(`Nothing to ask: the last ${replies.length} replies hold only story.`);return;}
+    button.disabled=true;showSkipRuleStatus('Asking the Planner LLM what is not story…');
+    try{
+      const result=await rpc('skipRules',{...survey,connectionId:config?.planner || ''},search.signal,95000);
+      if(search!==skipRuleSearch || disposed || targetChat!==chatId)return;
+      // Tried against the rules as they are now: the field may have been edited while waiting.
+      const current=$('ignoredTags').value;
+      const found=(result?.rules || []).map(entry=>({...entry,effect:skipRuleEffect(replies,current,entry.rule,names)})).filter(entry=>entry.effect.removed.length);
+      if(!found.length){showSkipRuleStatus('The Planner LLM found nothing more to skip.');return;}
+      $('skipSuggestionList').replaceChildren(...found.map(({rule,reason,effect})=>{
+        const label=document.createElement('label'),box=document.createElement('input'),text=document.createElement('span'),name=document.createElement('code'),removes=document.createElement('small');
+        label.className='et-check et-skip-rule';box.type='checkbox';box.value=rule;box.checked=!effect.story.length;
+        name.textContent=rule;removes.textContent=`Removes ${effect.removed.length} line${effect.removed.length===1?'':'s'} from the last ${replies.length} replies, e.g. ${quoted(effect.removed)}.`;
+        text.append(name,reason?` ${reason}`:'',' ',removes);
+        if(effect.story.length){const warning=document.createElement('small');warning.className='et-error';warning.textContent=` Also removes ${effect.story.length} line${effect.story.length===1?'':'s'} that read${effect.story.length===1?'s':''} like story, e.g. ${quoted(effect.story)}.`;text.append(warning);}
+        label.append(box,text);return label;
+      }));
+      $('skipSuggestions').hidden=false;
+      showSkipRuleStatus(`${found.length} suggestion${found.length===1?'':'s'}. Tick the rules to add, then choose Add selected rules.`);
+    }catch(error){
+      if(search!==skipRuleSearch || disposed)return;
+      showSkipRuleStatus(`Could not find skip rules: ${error.message}`,true);
+    }finally{
+      if(search===skipRuleSearch){
+        // The button lost focus while disabled: move it to the first suggestion, or back to the button.
+        const active=document.activeElement,lost=!active || active===document.body || active===button;
+        skipRuleSearch=null;button.disabled=false;
+        if(lost)($('skipSuggestions').hidden?button:$('skipSuggestionList').querySelector('input') || button).focus();
+      }
+    }
+  };
+  $('addSkipRules').onclick=()=>{
+    const chosen=[...$('skipSuggestionList').querySelectorAll('input[type="checkbox"]:checked')].map(box=>box.value);
+    if(!chosen.length){showSkipRuleStatus('Tick at least one rule to add.');return;}
+    const field=$('ignoredTags');
+    field.value=[field.value.trim().replace(/,\s*$/,''),...chosen].filter(Boolean).join(', ');
+    // The same events as typing, so the rules save and the next reading uses them.
+    field.dispatchEvent(new document.defaultView.Event('input',{bubbles:true}));field.dispatchEvent(new document.defaultView.Event('change',{bubbles:true}));
+    $('skipSuggestions').hidden=true;$('skipSuggestionList').replaceChildren();
+    showSkipRuleStatus(`Added ${chosen.length} rule${chosen.length===1?'':'s'}. Preview text to read shows what remains.`);
+    field.focus();
+  };
   $('previewReading').onclick=()=>{
     const latest=latestReply(),preview=$('readingPreview');
     preview.textContent=latest?transcriptFromMessage(ctx.messages.getContent(latest.id),$('ignoredTags').value) || 'No readable story text remains.':'Open a chat with an assistant reply to preview reading.';

@@ -3,7 +3,7 @@ import { createSetupWizard, saveSetupSettings, ONBOARDING_KEY } from './setup.js
 import { ABYSSAL_THEME_CSS } from './abyssal-theme.js';
 import { hostUuid, cardAliases, sha256Hex, GEMINI_VOICES, OPENAI_VOICES, additionalVoices, apiErrorMessage, MAX_SPEECH_CHARS, MAX_CHANNEL_VOLUME, speechProviderFamily, speechRequestLimits, normalizeName, normalizeVoiceCatalogue, characterCardRoles, validateCardRoles, reconcileCardCast, unisonSpeakers, speechSourceUnits, mixUnisonAudio, speechDownloadWav, transcriptFromMessage, readableText, readAlongIndex, locatePassages, spokenLength, validateCastConfig, validatePlan, npcCastActor, parsePlanJson, speechBatches, groupedSpeechBatches, audioBytes, fastClassifyPlan, resolvePlannerMode, attributionPlan, restoreAttribution, passageKey, mixerVolume, loudnessGain, castExport, castImport, applySoundCues, cueOffset, sfxCueOffset, transcriptLines, withoutLines } from './core.js';
 import { normalizeSpeedSliderMax, normalizePlaybackRate, normalizeVoiceGap, speakerPlaybackRate, effectivePlaybackRate, browserPlaybackRate, PLAYBACK_RATE_LIMITS, VOICE_GAP_LIMITS } from './core.js';
-import { musicMp3Header, escapePattern, soundQueryFallbacks, speechLookaheadEnd, backendRequestKind, LIMITED_SPEECH_PEAK, softClipCurve, spaceSoundEffects, readInjectedPlan, injectedCastRows, injectedSoundCues, soundSourceSegments, moveSoundCues, injectedSkipLines } from './core.js';
+import { musicMp3Header, escapePattern, soundQueryFallbacks, speechLookaheadEnd, backendRequestKind, LIMITED_SPEECH_PEAK, softClipCurve, spaceSoundEffects, readInjectedPlan, injectedCastRows, injectedSoundCues, soundSourceSegments, moveSoundCues, injectedSkipLines, ignoredTagNames, skipRuleSurvey, skipRuleEffect } from './core.js';
 import { createPlayedAudioCapture, playedAudioFilename, createWavArchive } from './played-audio.js';
 import { characterDeliveryMode, voiceDelivery, normalizeActingIntensity, ACTING_INTENSITY_LEVELS, normalizeMixerColumns, normalizeMixerVolumeLimits } from './delivery.js';
 import { createDrawerNavigation, DRAWER_UI_CSS } from './drawer-ui.js';
@@ -297,6 +297,11 @@ export async function setup(ctx) {
     .ensemble-tts .et-task-panel{min-width:0;padding:2px 0 12px}
     .ensemble-tts .et-task-panel[hidden]{display:none!important}
     .ensemble-tts .et-task-panel>.et-hint{margin:10px 0 14px;line-height:1.5}
+    .ensemble-tts .et-skip-suggestions{border:0;margin:6px 0;padding:0;display:grid;gap:8px;min-width:0}
+    .ensemble-tts .et-skip-suggestions>legend{padding:0;margin-bottom:4px;font-size:.85em;font-weight:600}
+    .ensemble-tts .et-skip-rule{align-items:flex-start}.ensemble-tts .et-skip-rule>input{margin-top:3px;flex:none}
+    .ensemble-tts .et-skip-rule small{display:block;opacity:.85}.ensemble-tts .et-skip-rule small.et-error{opacity:1}
+    .ensemble-tts .et-skip-status:empty{margin:0}
     .ensemble-tts .et-task-panel h3{font-size:1em}
     .ensemble-tts .et-task-panel>label{display:flex;flex-direction:column;gap:6px;margin:12px 0}
     .ensemble-tts .et-task-panel>.et-row{margin:12px 0}
@@ -403,6 +408,10 @@ export async function setup(ctx) {
       <label>Custom skip rules<textarea data-et="ignoredTags" rows="2" placeholder="summary, .status-panel, #phone-panel" aria-label="Skip tags and blocks"></textarea></label>
       <small>Tags, classes, IDs or text markers, separated by commas or spaces.</small>
       <div class="et-more"><button type="button" class="et-more-toggle" aria-expanded="false">Examples</button><small hidden>&lt;summary&gt;, .status-panel or #phone-panel skip that block and everything inside it. Any other text, such as [POV], a word in CAPITALS like GABI_MONITOR_START or {"mode":"scene-monitor", skips every line that contains it.</small></div>
+      <div class="et-row"><button type="button" data-et="findSkipRules" class="et-btn-subtle">Find with LLM</button></div>
+      <small>Asks the Planner LLM what in your last 6 replies is not story. One call; you choose which rules to add.</small>
+      <p data-et="skipRuleStatus" role="status" class="et-hint et-skip-status"></p>
+      <fieldset data-et="skipSuggestions" class="et-skip-suggestions" hidden><legend>Suggested skip rules</legend><div data-et="skipSuggestionList"></div><div class="et-row"><button type="button" data-et="addSkipRules" class="et-btn-subtle">Add selected rules</button></div></fieldset>
       <label class="et-check"><input data-et="skipMeta" type="checkbox" checked> Skip non-story blocks</label>
       <div class="et-row"><button data-et="previewReading" class="et-btn-subtle">Preview text to read</button></div>
       <small>Shows the latest reply after these filters. No LLM call.</small>
@@ -1840,7 +1849,9 @@ export async function setup(ctx) {
     const context={chatId:targetChat,delivery:resolvePlannerMode(value)!=='heuristic'?injectDelivery(value):'off',cast,
       sfx:Boolean(key) && value.enableSfx!==false,ambience:Boolean(key) && value.enableAmbience!==false,
       // Rows Choir would ignore are not requested on every generation.
-      skip:value.skipMeta!==false,language:Object.values(casting(value).communityRoutes || {}).some(Boolean)};
+      skip:value.skipMeta!==false,language:Object.values(casting(value).communityRoutes || {}).some(Boolean),
+      // Blocks the reader's own tag rules remove need no SKIP rows from the roleplay model.
+      skipTags:value.skipMeta!==false?ignoredTagNames(value.ignoredTags).filter(name=>/^[a-z][\w:-]*$/.test(name)).slice(0,40):[]};
     const signature=JSON.stringify(context),sent=sentInjectContexts.get(targetChat);
     // Unforced, a chat never synced from this page skips Off (nothing to undo). On chat load the
     // sync is forced, so an Off chosen elsewhere replaces the backend's saved Automatic.
@@ -2998,6 +3009,7 @@ export async function setup(ctx) {
     return loading;
   }
   async function switchChat(force=false) {
+    hideSkipRules();
     const id=ctx.getActiveChat().chatId;
     if(!force && id===chatId && config)return;
     // Capture the old chat before awaiting its save; a later navigation must win.
@@ -4969,6 +4981,62 @@ export async function setup(ctx) {
     await prepare(latest.id,false,undefined,Boolean(alreadyPlanned));
   }
   $('latest').onclick=()=>run(planLatest);
+  // Find with LLM (Custom skip rules): the Planner suggests rules from the latest replies. Each one is
+  // tried on those replies first: a rule that removes nothing is dropped, and one that would also
+  // remove lines reading like story starts unticked. Nothing is added until the user chooses.
+  let skipRuleSearch=null;
+  // A live region is announced reliably only while it stays in the page: an empty one is kept, not hidden.
+  const showSkipRuleStatus=(text,error=false)=>{const note=$('skipRuleStatus');note.textContent=text;note.classList.toggle('et-error',error);};
+  function hideSkipRules(){skipRuleSearch?.abort();skipRuleSearch=null;$('findSkipRules').disabled=false;$('skipSuggestions').hidden=true;$('skipSuggestionList').replaceChildren();showSkipRuleStatus('');}
+  const quoted=lines=>`“${Array.from(lines[0]).slice(0,90).join('')}${Array.from(lines[0]).length>90?'…':''}”`;
+  $('findSkipRules').onclick=async()=>{
+    hideSkipRules();
+    const search=skipRuleSearch=new AbortController(),targetChat=chatId,button=$('findSkipRules');
+    const replies=disposed || !targetChat?[]:ctx.messages.getRecent(200).filter(v=>!v.is_user && !v.extra?.is_system).slice(-6).map(v=>ctx.messages.getContent(v.id) ?? v.content).filter(Boolean);
+    if(!replies.length){showSkipRuleStatus('Open a chat with an assistant reply first.');return;}
+    const names=castNames(),survey=skipRuleSurvey(replies,$('ignoredTags').value,names);
+    if(!survey.tags.length && !survey.lines.length){showSkipRuleStatus(`Nothing to ask: the last ${replies.length} replies hold only story.`);return;}
+    button.disabled=true;showSkipRuleStatus('Asking the Planner LLM what is not story…');
+    try{
+      const result=await rpc('skipRules',{...survey,connectionId:config?.planner || ''},search.signal,95000);
+      if(search!==skipRuleSearch || disposed || targetChat!==chatId)return;
+      // Tried against the rules as they are now: the field may have been edited while waiting.
+      const current=$('ignoredTags').value;
+      const found=(result?.rules || []).map(entry=>({...entry,effect:skipRuleEffect(replies,current,entry.rule,names)})).filter(entry=>entry.effect.removed.length);
+      if(!found.length){showSkipRuleStatus('The Planner LLM found nothing more to skip.');return;}
+      $('skipSuggestionList').replaceChildren(...found.map(({rule,reason,effect})=>{
+        const label=document.createElement('label'),box=document.createElement('input'),text=document.createElement('span'),name=document.createElement('code'),removes=document.createElement('small');
+        label.className='et-check et-skip-rule';box.type='checkbox';box.value=rule;box.checked=!effect.story.length;
+        name.textContent=rule;removes.textContent=`Removes ${effect.removed.length} line${effect.removed.length===1?'':'s'} from the last ${replies.length} replies, e.g. ${quoted(effect.removed)}.`;
+        text.append(name,reason?` ${reason}`:'',' ',removes);
+        if(effect.story.length){const warning=document.createElement('small');warning.className='et-error';warning.textContent=` Also removes ${effect.story.length} line${effect.story.length===1?'':'s'} that read${effect.story.length===1?'s':''} like story, e.g. ${quoted(effect.story)}.`;text.append(warning);}
+        label.append(box,text);return label;
+      }));
+      $('skipSuggestions').hidden=false;
+      showSkipRuleStatus(`${found.length} suggestion${found.length===1?'':'s'}. Tick the rules to add, then choose Add selected rules.`);
+    }catch(error){
+      if(search!==skipRuleSearch || disposed)return;
+      showSkipRuleStatus(`Could not find skip rules: ${error.message}`,true);
+    }finally{
+      if(search===skipRuleSearch){
+        // The button lost focus while disabled: move it to the first suggestion, or back to the button.
+        const active=document.activeElement,lost=!active || active===document.body || active===button;
+        skipRuleSearch=null;button.disabled=false;
+        if(lost)($('skipSuggestions').hidden?button:$('skipSuggestionList').querySelector('input') || button).focus();
+      }
+    }
+  };
+  $('addSkipRules').onclick=()=>{
+    const chosen=[...$('skipSuggestionList').querySelectorAll('input[type="checkbox"]:checked')].map(box=>box.value);
+    if(!chosen.length){showSkipRuleStatus('Tick at least one rule to add.');return;}
+    const field=$('ignoredTags');
+    field.value=[field.value.trim().replace(/,\s*$/,''),...chosen].filter(Boolean).join(', ');
+    // The same events as typing, so the rules save and the next reading uses them.
+    field.dispatchEvent(new document.defaultView.Event('input',{bubbles:true}));field.dispatchEvent(new document.defaultView.Event('change',{bubbles:true}));
+    $('skipSuggestions').hidden=true;$('skipSuggestionList').replaceChildren();
+    showSkipRuleStatus(`Added ${chosen.length} rule${chosen.length===1?'':'s'}. Preview text to read shows what remains.`);
+    field.focus();
+  };
   $('previewReading').onclick=()=>{
     const latest=latestReply(),preview=$('readingPreview');
     preview.textContent=latest?transcriptFromMessage(ctx.messages.getContent(latest.id),$('ignoredTags').value) || 'No readable story text remains.':'Open a chat with an assistant reply to preview reading.';
