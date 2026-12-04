@@ -106,6 +106,83 @@ test('a host with download addresses gets a same-origin link to the track, reuse
   assert.match((await other.result()).message.error,/invalid music download address/);assert.equal(bad.calls.deleted.length,1);
 });
 
+test('a closed page\'s requests stop after five minutes away, unless the page comes back',async()=>{
+  const timers=[];let closed,signal;
+  const generate=async input=>{signal=input.signal;await new Promise((resolve,reject)=>input.signal?.addEventListener('abort',()=>reject(Object.assign(new Error('aborted'),{name:'AbortError'}))));};
+  const h=await harness(generate,null,null,(fn,ms)=>timers.push({fn,ms}),null,null,{},{on:(event,handler)=>{if(event==='FRONTEND_SESSION_CLOSED')closed=handler;}});
+  assert.equal(typeof closed,'function','the backend listens for closed pages');
+  h.send('plan',{transcript:'"Hello."',config,context:'data'},'p1');for(let i=0;i<50 && !signal;i++)await new Promise(resolve=>setTimeout(resolve,1));
+  // A page that comes back within the grace period keeps its request.
+  closed({frontendSessionId:'session-a'},'user-a');h.send('alive',{ids:['p1']},'a1');
+  for(const timer of timers.filter(timer=>timer.ms===300000).splice(0))timer.fn();
+  assert.equal(signal.aborted,false);
+  // Another page of the same user closing changes nothing here.
+  closed({frontendSessionId:'session-b'},'user-a');for(const timer of timers.filter(timer=>timer.ms===300000))timer.fn();
+  assert.equal(signal.aborted,false);
+  // One that does not come back has its request stopped.
+  const before=timers.length;closed({frontendSessionId:'session-a'},'user-a');
+  for(const timer of timers.slice(before).filter(timer=>timer.ms===300000))timer.fn();
+  assert.equal(signal.aborted,true);
+});
+
+test('a connection that refused temperature is asked with it again after switching models',async()=>{
+  const connection={id:'llm-a',is_default:true,model:'model-a'},requests=[];
+  const generate=async input=>{requests.push(input);if(input.parameters?.temperature!==undefined && input.model==='model-a')throw new Error('Unsupported value: temperature does not support 0 with this model. Only the default (1) value is supported.');return {content:'READY'};};
+  const h=await harness(generate,null,null,null,null,null,{},{connections:{get:async()=>connection,list:async()=>[connection]}});
+  h.send('testPlanner',{connectionId:'llm-a'},'one');await h.result();
+  assert.equal(requests.at(-1).parameters.temperature,undefined,'model-a is asked without it');
+  connection.model='model-b';h.sent.length=0;h.send('testPlanner',{connectionId:'llm-a'},'two');await h.result();
+  assert.equal(requests.at(-1).model,'model-b');assert.equal(requests.at(-1).parameters.temperature,0);
+});
+
+test('a reconnecting page gets its kept replies a few megabytes at a time',async()=>{
+  const body='A'.repeat(900000);
+  const h=await harness(null,async()=>({status:200,body,headers:{'content-type':'audio/mpeg'}}));
+  const ids=Array.from({length:8},(_,index)=>'p'+index);
+  for(const id of ids)h.send('freesoundPreview',{url:`https://cdn.freesound.org/previews/1/${id}.mp3`},id);
+  for(let i=0;i<200 && h.sent.filter(item=>ids.includes(item.message.id) && item.message.result).length<8;i++)await new Promise(resolve=>setTimeout(resolve,1));
+  h.sent.length=0;h.send('resend',{ids},'r1');
+  const resent=h.sent.filter(item=>ids.includes(item.message.id)).length;
+  assert.ok(resent>=1 && resent<=4,String(resent));assert.equal(h.sent.find(item=>item.message.id==='r1').message.result.resent,resent);
+  h.sent.length=0;h.send('resend',{ids:ids.slice(resent)},'r2');assert.ok(h.sent.filter(item=>ids.includes(item.message.id)).length>=1);
+});
+
+test('transfer ids differ after a backend restart and a fully read transfer is dropped soon after',async()=>{
+  const body='A'.repeat(1500000),receipts=[];
+  for(let run=0;run<2;run++){
+    const timers=[];const h=await harness(null,async()=>({status:200,body,headers:{'content-type':'audio/mpeg'}}),null,(fn,ms)=>timers.push({fn,ms}));
+    h.send('freesoundPreview',{url:'https://cdn.freesound.org/previews/1/1.mp3'},'big');
+    const receipt=(await h.result()).message.result.choirTransfer;receipts.push(receipt.id);assert.equal(receipt.parts,2);
+    for(let index=0;index<receipt.parts;index++){h.sent.length=0;h.send('transferPart',{transfer:receipt.id,index},'part'+index);assert.ok((await h.result()).message.result.data);}
+    assert.equal(timers.at(-1).ms,30000,'kept 30 s once every part was read');
+  }
+  assert.notEqual(receipts[0],receipts[1]);
+});
+
+test('a storage hiccup reading Plan inside the reply is not remembered as Off, and the remembered chats are bounded',async()=>{
+  let fail=true,reads=0;const files=new Map([['inject/chat-1.json',JSON.stringify({delivery:'auto',cast:['Mira'],sfx:false,ambience:false,skip:true,language:true})]]);
+  const read=async path=>{reads++;if(fail)throw new Error('Storage temporarily unavailable');if(!files.has(path))throw new Error('File not found');return files.get(path);};
+  // As the host does: getJson with a fallback returns it for any failure.
+  const userStorage={read,getJson:async(path,options)=>{try{return JSON.parse(await read(path));}catch{if(options && 'fallback' in options)return options.fallback;throw new Error('Failed to parse JSON');}},setJson:async()=>{}};
+  let interceptor;await harness(null,null,null,null,null,null,{},{registerInterceptor:handler=>{interceptor=handler;},userStorage});
+  const messages=[{role:'user',content:'Hi'}],context=chatId=>({chatId,userId:'user-a',generationType:'normal'});
+  assert.equal((await interceptor(messages,context('chat-1'))).messages.length,1,'nothing is added while storage fails');
+  fail=false;
+  assert.equal((await interceptor(messages,context('chat-1'))).messages.length,2,'the file is read again once storage answers');
+  const counted=reads;await interceptor(messages,context('chat-1'));assert.equal(reads,counted,'a read answer is remembered');
+  for(let index=0;index<500;index++)await interceptor(messages,context('other-'+index));
+  await interceptor(messages,context('chat-1'));assert.equal(reads,counted+501,'the oldest chat was forgotten and read again');
+});
+
+test('a Freesound error page reads as an unavailable preview, and card analysis gets three minutes',async()=>{
+  const h=await harness(null,async()=>{throw new Error('transparent proxy only serves audio data (received Content-Type: text/html)');});
+  h.send('freesoundPreview',{url:'https://cdn.freesound.org/previews/1/1.mp3'});
+  assert.match((await h.result()).message.error,/Freesound preview unavailable/);
+  const timers=[];const card=await harness(async()=>({content:JSON.stringify({roles:[]})}),null,null,(fn,ms)=>timers.push({fn,ms}));
+  card.send('cardCast',{card:{name:'Mira',description:'Mira is the lead.'}});await card.result();
+  assert.ok(timers.some(timer=>timer.ms===180000),timers.map(timer=>timer.ms).join(','));
+});
+
 test('music links: one shared download, bad files never cached, dead links fetched again, at most six file operations at once',async()=>{
   // Two pages asking for the same track at once share one download.
   let release;const shared=stagedMusic();const fetch=shared.files.fetch;shared.files.fetch=async(...args)=>{await new Promise(resolve=>release=resolve);return fetch(...args);};

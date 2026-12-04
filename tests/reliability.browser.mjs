@@ -793,6 +793,92 @@ test('deleting a message removes its saved audio',async()=>{
   }finally{await h.close();}
 });
 
+test('the mixer shows the sound, playback and save problems the drawer shows, also while closed',async()=>{
+  const h=await harness({master:1,channels:{},x:50,y:100,collapsed:false});try{
+    const mixer=document.querySelector('[data-choir-mixer]'),notice=()=>mixer.querySelector('.cm-notice');
+    h.$('showMixer').click();assert.equal(notice().hidden,true);
+    await configureFoley(h);h.state.bedPlayError=true;h.message.content='Rain drummed on the roof. She listened.';await h.plan();await h.play();
+    assert.match(notice().textContent,/Ambience skipped/);assert.equal(notice().hidden,false);assert.equal(notice().getAttribute('role'),'status');
+    // Closed, the mixer is ringed and its button says what went wrong.
+    mixer.querySelector('[aria-label="Collapse Choir voice mixer"]').click();
+    assert.equal(mixer.dataset.notice,'true');assert.match(mixer.querySelector('[aria-label="Open Choir voice mixer"]').title,/Ambience skipped/);
+    h.$('showMixer').click();h.state.bedPlayError=false;
+    // A playback error is named there too.
+    h.message.content='At dawn. "Hello." "Wait." The gate closed.';await h.plan();
+    h.state.failVoice='g';await h.click('play',text=>text.includes('Completed passages were retained'));h.state.failVoice=null;
+    assert.match(notice().textContent,/Completed passages were retained/);assert.equal(notice().dataset.error,'true');
+    // A save that fails is named there, and goes once a save succeeds.
+    h.state.failConfigSave=true;h.$('prefetch').value='2';h.$('prefetch').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));
+    await until(()=>/Save failed/.test(notice().textContent));
+    h.state.failConfigSave=false;h.$('save').click();await until(()=>!/Save failed/.test(notice().textContent));
+  }finally{h.state.failVoice=null;h.state.failConfigSave=false;await h.close();}
+});
+
+test('character speed controls follow the master speed while the drawer is out of the page',async()=>{
+  const h=await harness();try{
+    await h.plan();const parent=h.root.parentNode;h.root.remove();
+    setRange(h,document.querySelector('[aria-label="Playback speed in mixer"]'),'1.5');
+    parent.append(h.root);
+    assert.equal(document.querySelector('[aria-label="Mira speed value"]').value,'1.50');
+  }finally{await h.close();}
+});
+
+test('character accent fields show the Default accent as it is typed',async()=>{
+  const h=await harness();try{
+    const accents=()=>[...h.root.querySelectorAll('input')].filter(input=>/^(?:e\.g\. Irish|Default: )/.test(input.placeholder));
+    const count=accents().length;assert.ok(count>=2,String(count));
+    const type=value=>{h.$('defaultAccent').value=value;h.$('defaultAccent').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));};
+    type('General American English');assert.equal(accents().length,count);
+    assert.ok(accents().every(input=>input.placeholder==='Default: General American English'),accents().map(input=>input.placeholder).join(' | '));
+    type('');assert.ok(accents().every(input=>input.placeholder==='e.g. Irish, light Dublin accent'));
+  }finally{await h.close();}
+});
+
+test('the heuristic asks for no sound choices for a reply it cannot cast',async()=>{
+  const h=await harness();try{
+    await configureFoley(h);h.$('plannerMode').value='heuristic';h.$('plannerMode').dispatchEvent(new h.dom.window.Event('change'));
+    await h.click('latest',text=>text.includes('No LLM request was made'));await new Promise(resolve=>setTimeout(resolve,30));
+    assert.deepEqual(h.requests.map(request=>request.action),[]);
+    h.message.content='Rain drummed on the roof.';await h.plan();assert.ok(h.requests.some(request=>request.action==='sfx'),'a reply it casts still gets its sounds');
+  }finally{await h.close();}
+});
+
+test('Previous during Replay steps over a character set to No voice',async()=>{
+  const h=await harness();try{
+    await h.plan();await h.play();h.$('showMixer').click();document.querySelector('[aria-label="Guard no voice"]').click();
+    h.state.blockAudio=true;
+    const live=()=>voices(h).findLast(audio=>!audio.paused && !audio.done && audio.playedAt);
+    const reach=async speaker=>{await until(()=>h.$('status').textContent.endsWith(': '+speaker) && live());};
+    const finish=()=>{const audio=live();audio.done=true;audio.onended();};
+    [...h.$('messages').querySelectorAll('button')].find(button=>button.textContent==='Replay').click();
+    await reach('Narrator');finish();await reach('Mira');finish();await reach('Narrator');
+    h.$('previous').click();await reach('Mira');
+    assert.match(h.$('status').textContent,/: Mira$/,'back to Mira, past the silent Guard');
+  }finally{h.state.blockAudio=false;await h.close();}
+});
+
+test('a page going away cancels the requests it was still waiting for',async()=>{
+  const h=await harness();try{
+    h.state.held=true;h.$('latest').click();await until(()=>h.requests.some(request=>request.action==='plan'));
+    const id=h.requests.find(request=>request.action==='plan').id;
+    h.dom.window.dispatchEvent(new h.dom.window.Event('pagehide'));
+    assert.ok(h.requests.some(request=>request.action==='cancel' && request.id===id));
+  }finally{h.state.held=false;await h.close();}
+});
+
+test('skipping to the next paragraph while its speech is being prepared keeps that request instead of paying again',async()=>{
+  const h=await harness();try{
+    h.$('prefetch').value='1';h.$('prefetch').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));await until(()=>h.$('saveState').textContent==='Saved automatically');
+    h.state.blockAudio=true;h.state.holdSynthesisAt=2;const api=globalThis.__CHOIR_API__;
+    const first=api.playParagraph({text:'The road was quiet.',nextText:'Dawn broke over the road.'}).catch(error=>error);
+    await until(()=>h.synthesis.length===2);assert.match(h.synthesis[1].text,/Dawn broke/);
+    h.state.blockAudio=false;const second=api.playParagraph({text:'Dawn broke over the road.'});
+    await new Promise(resolve=>setTimeout(resolve,30));assert.equal(h.state.aborted,0,'the request was not cancelled');
+    h.state.releaseSynthesis();await second;await first;
+    assert.equal(h.synthesis.filter(input=>/Dawn broke/.test(input.text)).length,1);
+  }finally{h.state.blockAudio=false;h.state.releaseSynthesis?.();await h.close();}
+});
+
 test('autosave hides the manual save button and exposes a working retry only after storage failure',async()=>{
   const h=await harness();try{
     assert.equal(h.$('save').hidden,true);assert.equal(h.$('save').textContent,'Retry save');

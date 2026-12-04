@@ -3918,6 +3918,9 @@ export async function setup(ctx) {
     .choir-mixer .cm-player{padding:6px 10px;border-bottom:1px solid var(--cm-line);flex-shrink:0}
     .choir-mixer .cm-now{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:3px;min-width:0}
     .choir-mixer .cm-now>div{min-width:0}
+    .choir-mixer .cm-notice{margin:4px 0 0;font-size:11px;line-height:1.35;color:var(--cm-warning);white-space:pre-line;overflow-wrap:anywhere}
+    .choir-mixer .cm-notice[data-error="true"]{color:var(--lumiverse-danger,#ef7878)}
+    .choir-mixer[data-collapsed="true"][data-notice="true"]{box-shadow:0 6px 20px #0005,0 0 0 2px var(--cm-warning)}
     .choir-mixer .cm-caption{display:block;color:var(--cm-muted);font-size:9px;letter-spacing:.09em;text-transform:uppercase;margin-bottom:1px}
     .choir-mixer .cm-speaker{font-size:12px;font-weight:550;margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .choir-mixer .cm-sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
@@ -4591,6 +4594,19 @@ export async function setup(ctx) {
   const nowPlaying=document.createElement('div');nowPlaying.className='cm-now';
   const nowText=document.createElement('div'),playbackCaption=document.createElement('span');playbackCaption.className='cm-caption';nowText.append(playbackCaption,speakerLabel);
   const activity=document.createElement('span');activity.className='cm-activity';activity.setAttribute('aria-hidden','true');activity.innerHTML='<i></i><i></i><i></i><i></i>';nowPlaying.append(nowText,activity);
+  // The drawer is out of sight on a phone, so the mixer repeats what went wrong: sounds skipped,
+  // a save that failed, a playback error. A closed mixer shows a ring and names it in its title.
+  const mixerNotice=document.createElement('p');mixerNotice.className='cm-notice';mixerNotice.setAttribute('role','status');mixerNotice.hidden=true;
+  const mixerNotices=new Map();
+  function showMixerNotice(source,text='',error=true){
+    // Progress updates arrive many times a second during playback: nothing changed, nothing is drawn.
+    const known=mixerNotices.get(source);if(text?known?.text===text && known.error===error:!known)return;
+    if(text)mixerNotices.set(source,{text,error});else mixerNotices.delete(source);
+    const shown=[...mixerNotices.values()];mixerNotice.textContent=shown.map(notice=>notice.text).join('\n');mixerNotice.hidden=!shown.length;
+    mixerNotice.dataset.error=String(shown.some(notice=>notice.error));mixer.dataset.notice=String(Boolean(shown.length));
+    if(mixerState.collapsed)collapse.title=mixerCollapsedTitle();
+  }
+  const mixerCollapsedTitle=()=>`Choir voice mixer · click to open, drag to move${mixerNotice.textContent?` · ${mixerNotice.textContent.replace(/\n/g,' ')}`:''}`;
   function showVolume(input,readout,value){const percent=Math.round(Number(value)*100);readout.textContent=`${percent}%`;input.style.setProperty('--choir-level',`${percent/Number(input.max)}%`);input.setAttribute('aria-valuetext',`${percent} percent`);}
   function makeMixerVolume(name,value,readout,onValue,maxVolume=1){
     const root=document.createElement('div');root.className='cm-volume';
@@ -4679,7 +4695,7 @@ export async function setup(ctx) {
   const speakerSpeedRows=[];
   function paintSpeakerSpeeds(){
     const master=voiceRate();
-    for(let index=speakerSpeedRows.length-1;index>=0;index--)if(!speakerSpeedRows[index].speed.root.isConnected)speakerSpeedRows.splice(index,1);
+    for(let index=speakerSpeedRows.length-1;index>=0;index--)if(!root.contains(speakerSpeedRows[index].speed.root) && !mixer.contains(speakerSpeedRows[index].speed.root))speakerSpeedRows.splice(index,1);
     for(const row of speakerSpeedRows){
       const name=row.inMixer?`${row.speaker} speed in mixer`:`${row.speaker} speed`;
       row.speed.root.querySelector('input[type="range"]').setAttribute('aria-label',name);
@@ -4795,7 +4811,7 @@ export async function setup(ctx) {
   refreshMixerLayoutEditor();
   speedOptions.hidden=!mixerState.layout.speedPresets;speedMixerRow.hidden=!mixerState.layout.speedSlider;gapMixerRow.hidden=!mixerState.layout.gapSlider;
   levelsBody.append(channelTabs,channelsRoot,legend);levels.append(channelsTitle,levelsBody);
-  player.append(nowPlaying,transport,mixerSeek.root);mixerBody.append(player,masterLabel,playbackTuning,autoPlanRow,levels);mixer.append(mixerHeader,mixerBody);document.body.append(mixer);
+  player.append(nowPlaying,transport,mixerSeek.root,mixerNotice);mixerBody.append(player,masterLabel,playbackTuning,autoPlanRow,levels);mixer.append(mixerHeader,mixerBody);document.body.append(mixer);
   unsubs.push(()=>{autoPlanAction?.destroy();autoPlanAction=null;toolbarAutoPlan.remove();});
   function refreshAutoPlanControls(){
     $('drawerAutoPlan').checked=Boolean(config?.autoPlan);$('drawerAutoPlan').disabled=!chatId;
@@ -4968,7 +4984,7 @@ export async function setup(ctx) {
     setStyle(mixer,'borderWidth',collapsed?'0px':'1px');
     setHtml(collapse,collapsed?ICON_SOUND:ICON_CLOSE);
     collapse.setAttribute('aria-label',collapsed?'Open Choir voice mixer':'Collapse Choir voice mixer');
-    collapse.setAttribute('aria-expanded',String(!collapsed));collapse.title=collapsed?'Choir voice mixer · click to open, drag to move':'Collapse voice mixer';
+    collapse.setAttribute('aria-expanded',String(!collapsed));collapse.title=collapsed?mixerCollapsedTitle():'Collapse voice mixer';
     const doc=root?.ownerDocument || (typeof document!=='undefined'?document:null);
     const view=doc?.defaultView || (typeof window!=='undefined'?window:null);
     if(!doc || !view)return;
@@ -5172,6 +5188,7 @@ export async function setup(ctx) {
     if(disposed)return;
     for(const name of ['status','statusActions']) {$(name).textContent=text;$(name).classList.toggle('et-error',error);}
     for(const node of messageStatuses.get(messagePlaybackId) || []){node.textContent=text;node.title=text;}
+    showMixerNotice('playback',error?text:'');
   }
   const abortError = () => new DOMException('Stopped','AbortError');
   const scope = c => `native:${c.connection}`;
@@ -5580,7 +5597,7 @@ export async function setup(ctx) {
     for(const refresh of voiceRefreshes)void refresh();void npcEditor.refresh();
   }
   let settingsWriteQueue=null,pendingSettings=null,autosaveTimer=null,settingsEdit=0,preferenceBaseline={};const pendingRetentionPolicies=new Map(),chatBaselines=new Map();
-  function saveState(text,error=false){if(disposed)return;$('saveState').textContent=text;$('saveState').classList.toggle('et-error',error);$('save').hidden=!error || !text.startsWith('Save failed');}
+  function saveState(text,error=false){if(disposed)return;$('saveState').textContent=text;$('saveState').classList.toggle('et-error',error);$('save').hidden=!error || !text.startsWith('Save failed');showMixerNotice('save',error?text:'');}
   // Tell the backend whether this chat's replies should carry Choir's casting
   // (Plan inside the reply), and which names the roleplay model may use.
   // Only changes are sent; a chat that never used it sends nothing. Opening a
@@ -5717,6 +5734,12 @@ export async function setup(ctx) {
   const viewRoot=docRoot?.defaultView || (typeof window!=='undefined'?window:null);
   const saveOnLeave=()=>{void flushSettings().catch(()=>{});void persistMixer(false);};
   viewRoot?.addEventListener('pagehide',saveOnLeave);
+  // A page going away never reads its replies: its requests stop now, so no planner or voice
+  // keeps running (and being paid for) for nobody. A page kept for Back keeps them.
+  // Only work worth stopping: a settings write or a check is quick, and stopping the write could lose it.
+  const cancelPending=()=>{for(const [id,done] of pending)if(!['injectContext','alive','ping','resend','transferPart'].includes(done.action))try{ctx.sendToBackend({namespace:'choir',id,action:'cancel'});}catch{}};
+  const cancelOnLeave=event=>{if(!event?.persisted)cancelPending();};
+  viewRoot?.addEventListener('pagehide',cancelOnLeave);unsubs.push(()=>viewRoot?.removeEventListener('pagehide',cancelOnLeave));
   const saveOnHidden=()=>{if(docRoot?.visibilityState==='hidden')saveOnLeave();};docRoot?.addEventListener('visibilitychange',saveOnHidden);
   unsubs.push(()=>{root.removeEventListener('input',autoSaveEvent);root.removeEventListener('change',persistChange);viewRoot?.removeEventListener('pagehide',saveOnLeave);docRoot?.removeEventListener('visibilitychange',saveOnHidden);clearTimeout(autosaveTimer);});
 
@@ -5749,7 +5772,7 @@ export async function setup(ctx) {
           : `${backendRequestKind(action)} request timed out waiting for the backend. ${lastProgress?`Last reported stage: ${lastProgress.stage}. ${lastProgress.provider || ''} ${lastProgress.model || ''}.`:'The backend did not acknowledge this request; restart Choir and reload the page.'}`));
       },timeoutMs);
       const done=(error,result)=>{clearTimeout(timer);signal?.removeEventListener('abort',cancel);pending.delete(id);unwatch(id);error?reject(error):resolve(result);};
-      done.progress=progress=>{lastProgress=progress;onProgress?.(progress);};
+      done.progress=progress=>{lastProgress=progress;onProgress?.(progress);};done.action=action;
       pending.set(id,done); signal?.addEventListener('abort',cancel,{once:true});
       if(timeoutMs>=LIVENESS_SHORTEST_MS && !livenessUnsupported && !['alive','ping','resend','transferPart'].includes(action))watchLiveness(id,action);
       try {ctx.sendToBackend({namespace:'choir',id,action,input});} catch(error){done(error);}
@@ -6143,6 +6166,7 @@ export async function setup(ctx) {
   const openVoicePickers=new Set();
   unsubs.push(()=>{for(const close of [...openVoicePickers])close();});
   let castEditorId=0;
+  const accentPlaceholder=accent=>accent?`Default: ${accent}`:'e.g. Irish, light Dublin accent';
   function makeRow(actor,container,reserved=false,open=false) {
     const required=reserved || container===$('fixed') && actor===config.fixed[1];
     const row=document.createElement('div');row.className='et-card et-cast-row';
@@ -6358,7 +6382,7 @@ export async function setup(ctx) {
     pronunciation.addEventListener('input',promoteNameMapping);pronunciation.addEventListener('change',promoteNameMapping);
     sayAs.addEventListener('input',updatePronunciationHint);sayAsName.addEventListener('change',updatePronunciationHint);
     for(const node of [name,aliases])node.addEventListener('input',()=>{refreshPronunciationTargets();updatePronunciationHint();});updatePronunciationHint();
-    const accent=document.createElement('input');accent.value=actor.accent || '';accent.maxLength=300;accent.placeholder=config.defaultAccent?`Default: ${config.defaultAccent}`:'e.g. Irish, light Dublin accent';
+    const accent=document.createElement('input');accent.value=actor.accent || '';accent.maxLength=300;accent.dataset.choirAccent='';accent.placeholder=accentPlaceholder(config.defaultAccent);
     const deliveryMode=document.createElement('select');deliveryMode.dataset.choirDeliveryMode='';option(deliveryMode,'auto','Automatic acting');option(deliveryMode,'base','Base style only');option(deliveryMode,'off','No tone directions');deliveryMode.value=characterDeliveryMode(actor,normalizeName(actor.speaker)==='narrator');
     deliveryMode.title='Base style only ignores planner emotions. Accents and pronunciation remain active in every mode. Narrator defaults to steady narration.';
     const excluded=document.createElement('input');excluded.type='checkbox';excluded.checked=Boolean(actor.excluded);
@@ -7013,7 +7037,7 @@ export async function setup(ctx) {
     if(structured.length){const expanded=expandCardRoles(config,rolesForCard(card),card);config=expanded.value;if(expanded.renamed){clearPlan();renderCast();await persistConfig(chatId,config);}}
     if(!pendingCardAnalysis())return;
     status('Identifying this card’s characters with the Planner LLM…');
-    const result=await rpc('cardCast',{card:Object.fromEntries(['name','description','personality','scenario','first_mes'].map(field=>[field,String(card[field] || '')])),connectionId:config.planner},signal,60000,progress=>status(progress.stage));
+    const result=await rpc('cardCast',{card:Object.fromEntries(['name','description','personality','scenario','first_mes'].map(field=>[field,String(card[field] || '')])),connectionId:config.planner},signal,undefined,progress=>status(progress.stage));
     if(signal.aborted || disposed || version!==loadVersion)throw abortError();
     const roles=validateCardRoles(result.roles);
     config.cardCastAnalysis={key:activeCardKey,roles:roles.length?roles:structured};config.cardCastSourceTitle=card.name;config.cardCastSourceId=id;
@@ -7201,8 +7225,9 @@ export async function setup(ctx) {
         transcript=replacePersonaMacro(transcript,name);context=replacePersonaMacro(context,name);
         snapshot=personaFallbackCast(snapshot,name);
       }
-      // Sound choices need only the reply's words: they run while the speakers are cast.
-      const sounds=startSoundCues(transcript,ctrl,token,written);
+      // Sound choices need only the reply's words: they run while the speakers are cast. The local
+      // heuristic is instant, so there they wait for its plan: a reply it cannot cast makes no LLM request.
+      let sounds=plannerMode==='heuristic'?null:startSoundCues(transcript,ctrl,token,written);
       // With every quote covered by the block, no planner (LLM or Jev) is asked.
       const writtenRows=written?injectedCastRows(transcript,written):null;
       let fastPlan = null;
@@ -7216,6 +7241,7 @@ export async function setup(ctx) {
           failure.message=`Heuristic planning failed: ${error.message} No LLM request was made.`;
         }
         if(!fastPlan)throw new Error(failure.message || 'Heuristic could not identify the speaker. Add clear speaker tags or choose Jev or LLM. No LLM request was made.');
+        sounds=startSoundCues(transcript,ctrl,token,written);
       }
       // The Jev classifier, unless the reply's own casting already covers every quote.
       let jevFailure='',guessed=0;
@@ -7749,6 +7775,7 @@ export async function setup(ctx) {
   function showFoleyStatus(message='',error=true){
     if(disposed)return;
     $('sfxStatus').hidden=!message;$('sfxStatus').textContent=message;$('sfxStatus').classList.toggle('et-error',Boolean(message) && error);
+    showMixerNotice('sound',message,false);
   }
   async function synthesizeSpeechBlob(segment,snapshot,signal){
     if(signal.aborted)throw abortError();
@@ -8238,7 +8265,16 @@ export async function setup(ctx) {
         status(`Replaying ${audioProgress(recording.segments,index)}: ${recording.segments[index].speaker}`);
         const segment=recording.segments[index];
         let nextIndex=index+1;
-        advancePlayback=(direction=1)=>{if(!skipAudio || ctrl.signal.aborted || token!==revision)return;mix?.markDiscontinuous();const passage=segment.passageIndex ?? index;if(direction<0){let start=index;while(start>0 && (recording.segments[start-1].passageIndex ?? start-1)===passage)start--;nextIndex=Math.max(0,start-1);const previous=recording.segments[nextIndex].passageIndex ?? nextIndex;while(nextIndex>0 && (recording.segments[nextIndex-1].passageIndex ?? nextIndex-1)===previous)nextIndex--;}else while(nextIndex<recording.segments.length && (recording.segments[nextIndex].passageIndex ?? nextIndex)===passage)nextIndex++;pauseNext=heldPaused();skipAudio();};
+        advancePlayback=(direction=1)=>{if(!skipAudio || ctrl.signal.aborted || token!==revision)return;mix?.markDiscontinuous();const passage=segment.passageIndex ?? index;if(direction<0){
+          // Like live playback, Previous steps over passages that will not play (No voice, sounds
+          // switched off, beds); otherwise it would only restart the current one.
+          const passageOf=at=>recording.segments[at].passageIndex ?? at;
+          const startOf=at=>{const own=passageOf(at);while(at>0 && passageOf(at-1)===own)at--;return at;};
+          const plays=at=>{for(let item=at;item<recording.segments.length && passageOf(item)===passageOf(at);item++){const part=recording.segments[item];if(recording.blobs[item] && !speakerExcluded(part.speaker) && !(part.kind==='sfx' && config.enableSfx===false) && !isBed(part))return true;}return false;};
+          const start=startOf(index);nextIndex=start>0?startOf(start-1):0;
+          while(nextIndex>0 && !plays(nextIndex))nextIndex=startOf(nextIndex-1);
+          if(!plays(nextIndex))nextIndex=start;
+        }else while(nextIndex<recording.segments.length && (recording.segments[nextIndex].passageIndex ?? nextIndex)===passage)nextIndex++;pauseNext=heldPaused();skipAudio();};
         activePlayback={chatId:targetChat,messageId,content:recording.content,passage:segment.passageIndex ?? index,chunk:segment.chunkIndex ?? 0};
         for(const kind in beds){const marker=bedIndex(recording.segments,index,kind),bedBlob=bedEnabled(kind) && recording.blobs[marker];const entry=recording.segments[marker]?.[kind];followBed(entry?.stop?entry:bedBlob && entry,async()=>bedBlob,kind);}
         const paused=pauseNext;pauseNext=false;
@@ -8834,6 +8870,7 @@ export async function setup(ctx) {
   $('enableMusic').addEventListener('change',syncMusicPlayback);
   $('loopMusic').addEventListener('change',()=>{if(!$('loopMusic').checked && !controller && !currentAudio)stopBeds('music');updateTransport();});
   $('freesoundApiKey').addEventListener('input',()=>showFoleyStatus());
+  $('defaultAccent').addEventListener('input',()=>{const value=$('defaultAccent').value.trim().slice(0,300);for(const input of root.querySelectorAll('[data-choir-accent]'))input.placeholder=accentPlaceholder(value);});
   // Examples and Tips buttons show the longer help beneath them.
   const toggleMore=event=>{const button=event.target.closest?.('.et-more-toggle');if(!button || !root.contains(button))return;const text=button.nextElementSibling,open=text.hidden;text.hidden=!open;button.setAttribute('aria-expanded',String(open));};
   root.addEventListener('click',toggleMore);unsubs.push(()=>root.removeEventListener('click',toggleMore));
@@ -9130,8 +9167,8 @@ export async function setup(ctx) {
       if(targetChat && targetChat!==chatId)throw new Error('The paragraph belongs to a different chat.');
       invalidateVolatileAudio({kind:'prune'});
       const signature=JSON.stringify(capture());
-      const handoff=[...paragraphPrefetchControllers].filter(pending=>pending.choirFinished && pending.choirSignature===signature && typeof pending.choirNextText==='string' && pending.choirNextText.trim()===String(text || '').trim());
-      for(const pending of handoff)paragraphPrefetchControllers.delete(pending);
+      const handoff=[...paragraphPrefetchControllers].filter(pending=>(pending.choirFinished || pending.choirAhead) && pending.choirSignature===signature && typeof pending.choirNextText==='string' && pending.choirNextText.trim()===String(text || '').trim());
+      for(const pending of handoff){pending.choirHandedOff=true;paragraphPrefetchControllers.delete(pending);}
       stop(false,true);const token=revision;
       for(const pending of handoff)paragraphPrefetchControllers.add(pending);
       const cap = capture();
@@ -9143,6 +9180,10 @@ export async function setup(ctx) {
       const ctrl = new AbortController();ctrl.choirNextText = nextText;ctrl.choirSignature = signature;
       controller = ctrl;
       paragraphPrefetchControllers.add(ctrl);
+      // The next paragraph's preparation has its own handle: skipping to exactly that paragraph
+      // stops this one but hands the preparation over, so its speech and sounds are not paid twice.
+      const ahead=new AbortController();ahead.choirAhead=true;ahead.choirNextText=nextText;ahead.choirSignature=signature;
+      paragraphPrefetchControllers.add(ahead);ctrl.signal.addEventListener('abort',()=>{if(!ahead.choirHandedOff)ahead.abort();},{once:true});
       let finishParagraphWork=()=>Promise.resolve();
       updateTransport();
       const onAbort = () => ctrl.abort();
@@ -9185,10 +9226,10 @@ export async function setup(ctx) {
             const job=queue.pending.shift();
             if(playbackExcluded(job.batch)){speechJobs.delete(job.key);job.resolve(null);continue;}
             queue.active++;
-            getCachedOrSynthesize(job.batch,snapshot,ctrl.signal).then(job.resolve,job.reject).finally(()=>{queue.active--;pumpSpeech();});
+            getCachedOrSynthesize(job.batch,snapshot,job.upcoming?ahead.signal:ctrl.signal).then(job.resolve,job.reject).finally(()=>{queue.active--;pumpSpeech();});
           }
         };
-        const queueSpeech=(batch,prepare=true)=>{
+        const queueSpeech=(batch,prepare=true,upcoming=false)=>{
           const key=segmentCacheKey(batch,snapshot);
           const saved=readVolatileAudio(paragraphAudioCache,key);
           if(cachedSpeechKeys.has(key) && saved && !saved.signal){
@@ -9197,7 +9238,7 @@ export async function setup(ctx) {
           }
           if(!speechJobs.has(key)){
             let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});promise.catch(()=>{});
-            speechJobs.set(key,promise);speechQueues[batch.kind==='sfx'?1:0].pending.push({key,batch,resolve,reject});pumpSpeech();
+            speechJobs.set(key,promise);speechQueues[batch.kind==='sfx'?1:0].pending.push({key,batch,resolve,reject,upcoming});pumpSpeech();
             return promise;
           }
           return speechJobs.get(key);
@@ -9211,7 +9252,7 @@ export async function setup(ctx) {
           const prepareEnd=speechLookaheadEnd(candidates,index,Number(snapshot.prefetch)||0,{excluded:playbackExcluded});
           for(let next=index;next<=end && next<candidates.length;next++){
             const batch=candidates[next];if(isBed(batch) || playbackExcluded(batch))continue;
-            queueSpeech(batch,next<=prepareEnd);
+            queueSpeech(batch,next<=prepareEnd,next>=batches.length);
           }
         };
         ctrl.signal.addEventListener('abort',pumpSpeech,{once:true});
@@ -9225,7 +9266,7 @@ export async function setup(ctx) {
           // Prepare the next paragraph as its own call will plan it: same speaker hint, message and
           // position (by default the following paragraph of this message), or the speech is paid twice.
           const next={speaker:typeof nextSpeaker==='string'?nextSpeaker:'',messageId:nextMessageId ?? messageId ?? null,paragraphIndex:Number.isInteger(nextParagraphIndex)?nextParagraphIndex:Number.isInteger(paragraphIndex) && (nextMessageId ?? messageId)===messageId?paragraphIndex+1:null};
-          nextCueWork=loadParagraphCues(nextText, snapshot, next.speaker, ctrl.signal, carried, next.messageId, next.paragraphIndex).catch(() => {}).then(() => {
+          nextCueWork=loadParagraphCues(nextText, snapshot, next.speaker, ahead.signal, carried, next.messageId, next.paragraphIndex).catch(() => {}).then(() => {
             if(ctrl.signal.aborted || token!==revision)return;
             nextBatches=planAndBatchParagraph(nextText,snapshot,true,next.speaker,next.messageId,next.paragraphIndex);
             prefetchBeds(nextBatches);prefetchSpeech(currentBatchIndex);
@@ -9282,7 +9323,7 @@ export async function setup(ctx) {
         // cancellable by Stop, navigation and the caller until its queue drains.
         ctrl.choirFinished=true;
         void finishParagraphWork().finally(()=>{
-          paragraphPrefetchControllers.delete(ctrl);
+          paragraphPrefetchControllers.delete(ctrl);paragraphPrefetchControllers.delete(ahead);
           signal?.removeEventListener('abort',onAbort);
           if(!disposed)updateTransport();
         });
@@ -9330,7 +9371,7 @@ export async function setup(ctx) {
   unsubs.push(()=>{clearInterval(retentionTimer);document.removeEventListener('visibilitychange',returnToChoir);});
   const cleanup=()=>{
     if(disposed)return;disposed=true;loadVersion++;cancelAutoReplies();saveOnLeave();stop(false);
-    for(const done of [...pending.values()])done(abortError());
+    cancelPending();for(const done of [...pending.values()])done(abortError());
     unsubs.splice(0).forEach(fn=>fn());removeStyle();cleanupPlacements();
     try{audioDatabaseHandle?.close();}catch{}
     audioDatabaseHandle=null;audioDatabase=null;
