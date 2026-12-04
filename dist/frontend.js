@@ -4885,7 +4885,8 @@ export async function setup(ctx) {
     showFoleyStatus(previous && !previous.includes(warning)?`${previous}\n${warning}`:warning);
   }
   function playBed(layer){
-    try{layer.audio.play().then(syncPlayedAudio).catch(error=>failBed(layer,error));syncPlayedAudio();}catch(error){failBed(layer,error);}
+    // Pausing just as a bed starts rejects its play() with AbortError: that is no failure.
+    try{layer.audio.play().then(syncPlayedAudio).catch(error=>{if(error?.name!=='AbortError')failBed(layer,error);});syncPlayedAudio();}catch(error){failBed(layer,error);}
   }
   // Music uses the host's file API so the same sound can feed the speakers
   // and the saved mix. Cross-origin media would otherwise be silent in Web Audio.
@@ -4925,6 +4926,9 @@ export async function setup(ctx) {
   // A message can inherit continuous music without having a new music cue.
   // Save that bed as an opening marker so Replay can restore it on its own.
   function retainCarriedMusic(segments,cached,snapshot){
+    // While a new track still loads, the one fading out is no longer this chat's music: carrying
+    // it would drop the new track and start a second, out-of-step copy of the old one.
+    if(continuousMusic() && beds.music && !beds.music.audio)return cached;
     const firstSpeech=segments.findIndex(segment=>!segment.kind);
     if(firstSpeech<0 || segments.slice(0,firstSpeech).some(segment=>segment.kind==='music'))return cached;
     const playing=(beds.music?.audio?beds.music:[...fadingBeds].findLast(layer=>layer.kind==='music' && layer.audio));
@@ -7450,7 +7454,11 @@ export async function setup(ctx) {
     try {
     if(AudioContextClass){
       try{
-        audioContext ||= new AudioContextClass();await audioContext.resume();
+        audioContext ||= new AudioContextClass();
+        // A context that cannot start (no tap yet, a phone call) must not hold the clip: after a
+        // moment it plays through the element alone, at browser volume.
+        await Promise.race([audioContext.resume(),new Promise(resolve=>setTimeout(resolve,1500))]);
+        if(audioContext.state && audioContext.state!=='running')throw new Error('audio output is not ready');
         if(signal.aborted)throw abortError();
         if(normalize && !item?.unison){
           const measured=await playbackLoudness(blob,signal);
@@ -7833,24 +7841,35 @@ export async function setup(ctx) {
       return saveQueue;
     };
     // Beds load beside the speech queue, so a slow download never delays the words. Music tracks
-    // load one at a time in the order they are heard: three at once made the opening track arrive
-    // last (11 s in testing) and slowed speech. Freesound ambience stays parallel, since Freesound
-    // limits each download's speed on its own.
-    const bedLoads=new Map();let musicChain=Promise.resolve();
+    // load one at a time: three at once made the opening track arrive last (11 s in testing) and
+    // slowed speech. The track in effect where playback is, then the ones ahead, go first, so a
+    // resume or a skip never waits for tracks it has passed. Freesound ambience stays parallel,
+    // since Freesound limits each download's speed on its own.
+    const bedLoads=new Map(),badBeds=new Set(),musicWaiting=new Map();let musicBusy=false;
+    const nextMusic=()=>{
+      if(musicBusy || !musicWaiting.size)return;
+      const current=segments.length?Math.max(0,bedIndex(segments,Math.min(playIdx,segments.length-1),'music')):0;
+      const index=[...musicWaiting.keys()].sort((a,b)=>(a<current)-(b<current) || a-b)[0],start=musicWaiting.get(index);
+      musicWaiting.delete(index);musicBusy=true;
+      start().finally(()=>{musicBusy=false;nextMusic();});
+    };
     const loadBed=index=>{
       if(!bedLoads.has(index)){
-        const queued=segments[index].kind==='music'?musicChain:Promise.resolve();
-        const load=queued.then(async()=>{
         const seg=segments[index],key=cacheKey(seg,snapshot);
+        // Read once, now: Stop replaces the shared controller, and a later read would miss it.
         const signal=seg.kind==='music' && continuousMusic()?bedPrefetch.signal:ctrl.signal;
-        const source=passages[key] ||= await fetchFoleyAudio(seg,snapshot,signal);
-        // Persist the bytes, not just the selected URL. Cached replay should
-        // not have to download a whole music track again before it can play.
-        if(seg.kind==='music')await musicAudioBlob(source,signal);
-        blobs[index]=source;
-        void persist();return blobs[index];
-        });
-        if(segments[index].kind==='music')musicChain=load.catch(()=>{});
+        const run=async()=>{
+          signal.throwIfAborted();
+          // A file the browser could not play is not fetched again during this playback.
+          if(badBeds.has(key))throw new Error('This background track could not be played.');
+          const source=passages[key] ||= await fetchFoleyAudio(seg,snapshot,signal);
+          // Persist the bytes, not just the selected URL: cached replay should not download a
+          // whole track again. They go on a copy; the chosen track is shared by other replies.
+          const loaded=seg.kind==='music'?{...source,blob:await musicAudioBlob(source,signal)}:source;
+          passages[key]=blobs[index]=loaded;
+          void persist();return loaded;
+        };
+        const load=seg.kind==='music'?new Promise((resolve,reject)=>{musicWaiting.set(index,()=>run().then(resolve,reject));nextMusic();}):run();
         bedLoads.set(index,load.catch(error=>{if(!ctrl.signal.aborted && token===revision)warnFoley(error);throw error;}));
       }
       return bedLoads.get(index);
@@ -8009,7 +8028,7 @@ export async function setup(ctx) {
         activePlayback={chatId:source.chatId,messageId:source.messageId,content:source.content,passage:seg.passageIndex ?? playIdx,chunk:seg.chunkIndex ?? 0};
         const offset=resumePending && source.resume.passage===activePlayback.passage && source.resume.chunk===activePlayback.chunk?source.resume.seconds:0;resumePending=false;
         const paused=pauseNext;pauseNext=false;
-        for(const kind in beds){const marker=bedIndex(segments,playIdx,kind);followBed(segments[marker]?.[kind],()=>loadBed(marker),kind,()=>{delete passages[cacheKey(segments[marker],snapshot)];blobs[marker]=undefined;void persist();});}
+        for(const kind in beds){const marker=bedIndex(segments,playIdx,kind);followBed(segments[marker]?.[kind],()=>loadBed(marker),kind,()=>{const key=cacheKey(segments[marker],snapshot);if(passages[key]?.url)musicDownloads.delete(passages[key].url);badBeds.add(key);const bad=Promise.reject(new Error('This background track could not be played.'));bad.catch(()=>{});bedLoads.set(marker,bad);delete passages[key];blobs[marker]=undefined;void persist();});}
         try{await playBlob(blob,ctrl.signal,seg.speaker,offset,snapshot.normalizeLoudness,paused,{messageId:source.messageId,items:segments,index:playIdx,gapMs:gapBefore(segments,playIdx)});}
         catch(error){
           // Undecodable speech is dropped from both caches, so the next Play requests it afresh.
@@ -8811,7 +8830,8 @@ export async function setup(ctx) {
     // A bed loops, so a file of up to a minute serves as well as a longer one and downloads in a
     // fraction of the time; the bed's full range is searched only when nothing that short exists.
     const ranges=seg.kind==='ambience' && filter===AMBIENCE_FILTER?[AMBIENCE_SHORT_FILTER,filter]:[filter];
-    for(const [words,range] of ranges.flatMap(range=>soundQueryFallbacks(query).map(words=>[words,range]))){
+    // The exact words come first in every range; only then is a word dropped.
+    for(const [words,range] of soundQueryFallbacks(query).flatMap(words=>ranges.map(range=>[words,range]))){
       if(previewUrl)break;
       const result=await rpc('freesound',{query:words,filter:range,apiKey,kind:seg.kind,moment:seg.moment,
         decisionConnection:snapshot.decisionConnection,jevApiKey:snapshot.jevApiKey,jevEndpoint:snapshot.jevEndpoint},signal,10000);
@@ -8863,10 +8883,10 @@ export async function setup(ctx) {
         catch(error){if(signal.aborted)throw error;break;}
         if(response.ok){
           const bytes=new Uint8Array(await response.arrayBuffer());signal.throwIfAborted();
-          if(!musicMp3Header(bytes))throw new Error('The music download is not a valid MP3 file.');
-          return new Blob([bytes],{type:'audio/mpeg'});
-        }
-        if(response.status!==404 || attempt)break;
+          if(musicMp3Header(bytes))return new Blob([bytes],{type:'audio/mpeg'});
+        }else if(response.status!==404)break;
+        if(attempt)break;
+        // An expired copy (404) or a file that is not an MP3 is fetched again, once.
         reply=await rpc('musicAudio',{url,refresh:true},signal,MUSIC_DOWNLOAD_MS);
       }
       if(reply?.downloadUrl)reply=await rpc('musicAudio',{url,inline:true},signal,MUSIC_DOWNLOAD_MS);
@@ -8880,7 +8900,9 @@ export async function setup(ctx) {
     // Recordings saved by older versions may still name a blob: address.
     const blob=track.url?.startsWith('blob:')?await fetch(track.url,{signal}).then(response=>response.blob()):await waitWithSignal(downloadMusic(track.url),signal);
     signal?.throwIfAborted();if(!blob.size)throw new Error('The music track was empty.');
-    return track.blob=blob;
+    // The bytes stay with the shared download, not on the chosen track: up to 64 choices are
+    // cached, and each holding a whole track would keep up to 64 tracks in memory.
+    return blob;
   }
   // Select once; the host proxies music audio so Web Audio can include it in
   // the same mix heard through the speakers. Existing URL caches also work.
@@ -9117,7 +9139,9 @@ export async function setup(ctx) {
             let played=0;const warnings=new Set(cueWarning?[cueWarning]:[]);showFoleyStatus(cueWarning?`SFX skipped: ${cueWarning}. Speech continues.`:missingFoleyKey(snapshot),Boolean(cueWarning));
         const warnFoley=error=>{warnings.add(error.message);showFoleyStatus(`SFX skipped: ${[...warnings].join('; ')}. Speech continues.`);};
         // followBed later picks these loads up from paragraphAudioCache.
-        const prefetchBeds=list=>{for(const batch of list)if(isBed(batch) && !batch[batch.kind].stop && !playbackExcluded(batch))getCachedOrSynthesize(batch,snapshot,bedPrefetch.signal).catch(()=>{});};
+        // A music marker's choice is only a title and address: its track downloads now too, so
+        // the next paragraph's music is ready when it starts.
+        const prefetchBeds=list=>{for(const batch of list)if(isBed(batch) && !batch[batch.kind].stop && !playbackExcluded(batch))getCachedOrSynthesize(batch,snapshot,bedPrefetch.signal).then(track=>batch.kind==='music'?musicAudioBlob(track,bedPrefetch.signal):track).catch(()=>{});};
         prefetchBeds(batches);
 
         const speechJobs=new Map(),speechQueues=[{pending:[],active:0,limit:Math.max(1,Number(snapshot.concurrency)||1)},{pending:[],active:0,limit:1}];

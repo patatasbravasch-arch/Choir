@@ -2978,24 +2978,55 @@ const MUSIC_MAX_BYTES=25*1024*1024;
 // the inline copy (a track as about 10 MB of text, rebuilt and decoded in the page) is what failed.
 // Lumiverse keeps a file 30 minutes after its last use, so a track asked for again within 20
 // minutes is the same file. Only the user who fetched it may download it, hence the user in the key.
-const MUSIC_LINK_REUSE_MS=20*60*1000,musicLinks=new Map();
+const MUSIC_LINK_REUSE_MS=20*60*1000,musicLinks=new Map(),musicLinkLoads=new Map();
+// Lumiverse refuses a ninth file operation in flight for an extension, across all its users:
+// Choir keeps to six, and a seventh waits for a slot to be handed over.
+const FILE_SLOTS=6,fileSlotWaiters=[];let fileSlotsUsed=0;
+async function withFileSlot(run){
+  if(fileSlotsUsed<FILE_SLOTS)fileSlotsUsed++;else await new Promise(resolve=>fileSlotWaiters.push(resolve));
+  try{return await run();}finally{const next=fileSlotWaiters.shift();if(next)next();else fileSlotsUsed--;}
+}
+const settleOrAbort=(promise,signal)=>!signal?promise:signal.aborted?Promise.reject(signal.reason):new Promise((resolve,reject)=>{
+  const stop=()=>reject(signal.reason);signal.addEventListener('abort',stop,{once:true});
+  promise.then(value=>{signal.removeEventListener('abort',stop);resolve(value);},error=>{signal.removeEventListener('abort',stop);reject(error);});
+});
+const dropMusicFile=(fileId,userId)=>{if(fileId)void withFileSlot(()=>spindle.files.delete(fileId,userId)).catch(()=>{});};
 async function musicDownloadLink(url,userId,signal,refresh){
   for(const [key,entry] of musicLinks)if(Date.now()-entry.usedAt>MUSIC_LINK_REUSE_MS)musicLinks.delete(key);
-  const key=JSON.stringify([userId || '',url]),kept=musicLinks.get(key);
-  if(kept && !refresh){kept.usedAt=Date.now();return {downloadUrl:kept.downloadUrl,size:kept.size};}
-  const files=spindle.files,file=await files.fetch(url,{userId,fileName:'Choir-music.mp3',maxBytes:MUSIC_MAX_BYTES,timeoutMs:60000,signal});
+  const key=JSON.stringify([userId || '',url]),files=spindle.files;
+  // A page that could not use the link asks again with refresh: that copy is gone or bad.
+  if(refresh){const stale=musicLinks.get(key);musicLinks.delete(key);dropMusicFile(stale?.fileId,userId);}
+  const kept=musicLinks.get(key);
+  if(kept){
+    // Asking for the address again renews the file's 30 minutes, and fails if it has expired.
+    try{const downloadUrl=await withFileSlot(()=>files.getDownloadUrl(kept.fileId,userId));kept.usedAt=Date.now();return {downloadUrl,size:kept.size};}
+    catch{if(musicLinks.get(key)===kept)musicLinks.delete(key);}
+  }
+  // Pages asking for the same track at once share one download; a page that gives up does not
+  // cancel it for the others, and the finished copy is kept for the next request.
+  let load=musicLinkLoads.get(key);
+  if(!load){load=fetchMusicLink(key,url,userId).finally(()=>musicLinkLoads.delete(key));musicLinkLoads.set(key,load);}
+  return settleOrAbort(load,signal);
+}
+async function fetchMusicLink(key,url,userId){
+  const files=spindle.files,stop=new AbortController(),timer=setTimeout(()=>stop.abort(new Error('The music download timed out.')),90000);
+  let file;
   try{
-    signal.throwIfAborted();
+    file=await withFileSlot(()=>files.fetch(url,{userId,fileName:'Choir-music.mp3',maxBytes:MUSIC_MAX_BYTES,timeoutMs:60000,signal:stop.signal}));
     if(!file?.fileId || !Number.isSafeInteger(file.size) || file.size<4 || file.size>MUSIC_MAX_BYTES)throw new Error('Invalid or oversized music download (25 MB limit).');
-    const downloadUrl=await files.getDownloadUrl(file.fileId,userId);
-    signal.throwIfAborted();
+    // The first bytes must be an MP3 before any page is sent to the file.
+    const head=await withFileSlot(()=>files.readChunk({fileId:file.fileId},0,userId));
+    if(!(head?.data instanceof Uint8Array) || !musicMp3Header(head.data))throw new Error('The music download is not a valid MP3 file.');
+    const downloadUrl=await withFileSlot(()=>files.getDownloadUrl(file.fileId,userId));
     if(typeof downloadUrl!=='string' || !/^\/(?!\/)/.test(downloadUrl))throw new Error('Lumiverse returned an invalid music download address.');
-    musicLinks.set(key,{downloadUrl,size:file.size,usedAt:Date.now()});
+    const previous=musicLinks.get(key);
+    musicLinks.set(key,{downloadUrl,size:file.size,fileId:file.fileId,usedAt:Date.now()});
+    if(previous && previous.fileId!==file.fileId)dropMusicFile(previous.fileId,userId);
     return {downloadUrl,size:file.size};
   }catch(error){
-    if(file?.fileId)try{await files.delete(file.fileId,userId);}catch{}
+    dropMusicFile(file?.fileId,userId);
     throw error;
-  }
+  }finally{clearTimeout(timer);}
 }
 async function downloadMusicAudio(url,userId,signal){
   // Incompetech labels its MP3 files application/octet-stream. The transparent
@@ -3015,13 +3046,13 @@ async function downloadMusicAudio(url,userId,signal){
   }
   let file;
   try{
-    file=await files.fetch(url,{userId,fileName:'Choir-music.mp3',maxBytes:MUSIC_MAX_BYTES,timeoutMs:60000,signal});
+    file=await withFileSlot(()=>files.fetch(url,{userId,fileName:'Choir-music.mp3',maxBytes:MUSIC_MAX_BYTES,timeoutMs:60000,signal}));
     signal.throwIfAborted();
     if(!file?.fileId || !Number.isSafeInteger(file.size) || file.size<4 || file.size>MUSIC_MAX_BYTES)throw new Error('Invalid or oversized music download (25 MB limit).');
     const parts=[];let offset=0,carry=new Uint8Array();
     while(offset<file.size){
       signal.throwIfAborted();
-      const chunk=await files.readChunk({fileId:file.fileId},offset,userId);
+      const chunk=await withFileSlot(()=>files.readChunk({fileId:file.fileId},offset,userId));
       signal.throwIfAborted();
       const data=chunk?.data;
       if(!(data instanceof Uint8Array) || !data.length || data.length>1024*1024 || chunk.offset!==offset || chunk.size!==file.size || data.length>file.size-offset || chunk.eof!==(offset+data.length===file.size))throw new Error('The music download was incomplete.');
@@ -3035,7 +3066,7 @@ async function downloadMusicAudio(url,userId,signal){
     }
     if(carry.length)parts.push(btoa(String.fromCharCode(...carry)));
     return {base64:parts.join(''),mimeType:'audio/mpeg'};
-  }finally{if(file?.fileId)try{await files.delete(file.fileId,userId);}catch{}}
+  }finally{if(file?.fileId)try{await withFileSlot(()=>files.delete(file.fileId,userId));}catch{}}
 }
 // The catalog is fetched once per backend process; a failed fetch is retried after a minute, not per cue.
 let musicCatalog, musicCatalogFailedAt = 0;

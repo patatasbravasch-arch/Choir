@@ -370,6 +370,7 @@ async function harness(mixerPreferences,mobile=false){
     set playbackRate(value){const limit=state.audioLimits||{min:0.0625,max:16};if(!(value>=limit.min && value<=limit.max))throw new RangeError(`playbackRate ${value} is not supported`);this._rate=value;this.rates.push(value);}
     play(){
       if(this.loop && state.bedPlayError)return Promise.reject(Object.assign(new Error('Playback requires a user gesture'),{name:'NotAllowedError'}));
+      if(this.loop && state.bedPlayAbort)return Promise.reject(Object.assign(new Error('The play() request was interrupted by a call to pause()'),{name:'AbortError'}));
       this.paused=false;this.playedAt=Date.now();this.onloadedmetadata?.();
       if(this.loop && state.bedDecodeError)setTimeout(()=>{this.paused=true;this.onerror?.();},2);
       if(!state.blockAudio)setTimeout(()=>{this.currentTime=20;this.endedAt=Date.now();this.onended?.();},2);return Promise.resolve();
@@ -1844,6 +1845,58 @@ test('music tracks download one at a time in the order heard, once per track, an
  }finally{h.state.blockAudio=false;h.state.holdMusicAudio=false;for(const release of h.state.heldMusicAudio?.splice(0) || [])release();await h.close();}
 });
 
+test('Stop with Loop music on cancels music tracks still waiting to download',async()=>{
+ const h=await harness();try{
+  await turnOnMusic(h);await toggle(h,'loopMusic',true);h.state.musicTitles={Dark:'Crypto',Bright:'Sunrise'};h.state.holdMusicAudio=true;
+  h.message.content='Night fell. "Hello." Dawn broke. "Wait."';await h.plan();h.state.blockAudio=true;h.$('play').click();
+  await until(()=>musicAsks(h).length===1);
+  h.$('stop').click();h.state.holdMusicAudio=false;for(const release of h.state.heldMusicAudio.splice(0))release();
+  await new Promise(resolve=>setTimeout(resolve,40));
+  assert.deepEqual(h.requests.filter(request=>request.action==='music').map(request=>request.input.feels[0]),['Dark'],'the second track is never chosen');
+  assert.equal(musicAsks(h).length,1);
+ }finally{h.state.blockAudio=false;h.state.holdMusicAudio=false;for(const release of h.state.heldMusicAudio?.splice(0) || [])release();await h.close();}
+});
+
+test('after skipping ahead, the music in effect downloads before tracks already passed',async()=>{
+ const h=await harness();try{
+  await turnOnMusic(h);h.state.musicTitles={Dark:'Crypto',Intense:'Storm',Bright:'Sunrise'};h.state.holdMusicAudio=true;
+  h.message.content='Night fell. "Hello." The storm broke. "Wait." Dawn broke. "Go."';await h.plan();h.state.blockAudio=true;h.$('play').click();
+  await until(()=>musicAsks(h).length===1);
+  // Skip to the last spoken block, past the storm's music.
+  for(let step=0;step<5;step++){document.querySelector('[data-choir-action="next"]').click();await new Promise(resolve=>setTimeout(resolve,15));}
+  await new Promise(resolve=>setTimeout(resolve,30));
+  h.state.holdMusicAudio=false;for(const release of h.state.heldMusicAudio.splice(0))release();
+  await until(()=>musicAsks(h).length>=2);
+  assert.ok(musicAsks(h)[1].input.url.endsWith('Sunrise.mp3'),musicAsks(h).map(request=>request.input.url.split('/').pop()).join(', '));
+ }finally{h.state.blockAudio=false;h.state.holdMusicAudio=false;for(const release of h.state.heldMusicAudio?.splice(0) || [])release();await h.close();}
+});
+
+test('ambience tries its exact words in every length before dropping a word',async()=>{
+ const h=await harness();try{
+  await configureFoley(h);h.state.noShortBeds=true;h.state.soundCues={cues:[],ambience:[{segment:0,trigger:'Rain drummed',query:'heavy rain thunder'}],music:[]};
+  h.message.content='Rain drummed on the roof. She listened.';await h.plan();await h.play();
+  const searches=h.requests.filter(request=>request.action==='freesound' && request.input.kind==='ambience').map(request=>request.input.query+'@'+request.input.filter);
+  assert.deepEqual(searches,['heavy rain thunder@duration:[10 TO 60]','heavy rain thunder@duration:[10 TO 120]']);
+ }finally{await h.close();}
+});
+
+test('pausing just as a bed starts keeps the bed and shows no error',async()=>{
+ const h=await harness();try{
+  await configureFoley(h);h.state.bedPlayAbort=true;h.message.content='Rain drummed on the roof. She listened.';await h.plan();
+  h.state.blockAudio=true;h.$('play').click();await until(()=>beds(h).length===1);await new Promise(resolve=>setTimeout(resolve,20));
+  assert.doesNotMatch(h.$('sfxStatus').textContent,/skipped/);assert.equal(h.$('sfxStatus').hidden,true);
+ }finally{h.state.blockAudio=false;await h.close();}
+});
+
+test('a clip never waits on audio output that cannot start: it plays at browser volume after a moment',async()=>{
+ const originalContext=globalThis.AudioContext;
+ globalThis.AudioContext=class{state='suspended';sampleRate=24000;currentTime=0;resume(){return new Promise(()=>{});}async close(){}createGain(){return {gain:{value:1},connect(){},disconnect(){}};}createMediaElementSource(){return {connect(){},disconnect(){}};}createMediaStreamDestination(){return {stream:{getTracks:()=>[]}};}};
+ const h=await harness();try{
+  h.message.content='She listened.';await h.plan();const started=Date.now();await h.play();
+  assert.ok(Date.now()-started<6000,'playback finished');assert.ok(voices(h).length>=1);
+ }finally{await h.close();globalThis.AudioContext=originalContext;}
+});
+
 test('a music marker proxies the chosen incompetech track under speech with its credit and follows the Music slider and pause',async()=>{
  const h=await harness();try{
   h.$('showMixer').click();assert.equal(document.querySelector('[aria-label="Music volume"]').value,'1');assert.equal(h.$('music').getAttribute('aria-pressed'),'false');
@@ -1862,7 +1915,9 @@ test('a music marker proxies the chosen incompetech track under speech with its 
   h.$('stop').click();h.$('music').click();await until(()=>h.store.get('chat:chat-a').enableMusic===true);
   const musicRequests=()=>h.requests.filter(request=>request.action==='music').length;
   h.state.blockAudio=false;h.state.bedPlayError=true;await h.play();assert.match(h.$('sfxStatus').textContent,/Music skipped \(Dark, Soundtrack\): Browser blocked background audio/);
-  h.state.bedPlayError=false;h.state.bedDecodeError=true;await h.play();assert.equal(musicRequests(),1);await until(()=>/Music skipped \(Dark, Soundtrack\): Browser could not play the incompetech track/.test(h.$('sfxStatus').textContent));
+  // Speech is held until the bed reports its decode error: a reply already over drops its bed.
+  h.state.bedPlayError=false;h.state.bedDecodeError=true;h.state.blockAudio=true;h.$('play').click();await until(()=>/Music skipped \(Dark, Soundtrack\): Browser could not play the incompetech track/.test(h.$('sfxStatus').textContent));assert.equal(musicRequests(),1);
+  h.$('stop').click();h.state.blockAudio=false;
   h.state.bedDecodeError=false;await h.play();assert.equal(musicRequests(),2);assert.match(beds(h).at(-1).src,/^blob:/);
  }finally{await h.close();}
 });
@@ -2000,6 +2055,15 @@ test('Cue loads the next paragraph bed early and the hand-off reuses that load',
   await until(()=>beds(h).length===1 && !beds(h)[0].paused);
   assert.equal(h.state.bedFetches.length,1);assert.equal(h.requests.filter(request=>request.action==='freesound').length,1);
  }finally{await h.close();await first;}
+});
+
+test('Cue downloads the next paragraph\'s music track ahead, not only its title',async()=>{
+ const h=await harness();try{
+  await toggle(h,'enableMusic',true);h.$('prefetch').value='1';h.$('prefetch').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));await until(()=>h.$('saveState').textContent==='Saved automatically');await h.reload();
+  h.state.musicTitles={Dark:'Crypto',Bright:'Sunrise'};
+  await globalThis.__CHOIR_API__.playParagraph({text:'The road was quiet.',nextText:'Dawn broke over the road.'});
+  await until(()=>h.requests.some(request=>request.action==='musicAudio' && request.input.url.endsWith('Sunrise.mp3')));
+ }finally{await h.close();}
 });
 
 test('Cue prefetch names the music chosen for the current paragraph before it starts',async()=>{

@@ -95,8 +95,8 @@ test('a host with download addresses gets a same-origin link to the track, reuse
   const h=await withMusicFiles(files);
   const ask=async(id,input={},user='user-a')=>{h.send('musicAudio',{url:musicUrl,...input},id,user);for(let i=0;i<500;i++){const reply=h.sent.find(item=>item.message.id===id && (item.message.result || item.message.error));if(reply)return JSON.parse(JSON.stringify(reply.message));await new Promise(resolve=>setTimeout(resolve,1));}throw Error('No reply');};
   assert.deepEqual((await ask('one')).result,{downloadUrl:'/api/v1/spindle-files/choir/music-file',size:7,mimeType:'audio/mpeg'});
-  // No bytes pass through the backend, and the file stays for the page to download.
-  assert.equal(calls.reads.length,0);assert.equal(calls.deleted.length,0);assert.deepEqual(links,[{fileId:'music-file',userId:'user-a'}]);
+  // Only the first bytes are read, to check it is an MP3; the file stays for the page to download.
+  assert.deepEqual(calls.reads.map(read=>read.offset),[0]);assert.equal(calls.deleted.length,0);assert.deepEqual(links,[{fileId:'music-file',userId:'user-a'}]);
   assert.equal((await ask('two')).result.downloadUrl,'/api/v1/spindle-files/choir/music-file');assert.equal(calls.fetches.length,1,'the same track is not fetched again');
   await ask('three',{},'user-b');assert.equal(calls.fetches.length,2,'another user gets a file of their own');
   await ask('four',{refresh:true});assert.equal(calls.fetches.length,3,'an expired copy is fetched again');
@@ -104,6 +104,32 @@ test('a host with download addresses gets a same-origin link to the track, reuse
   // An address that is not same-origin is refused, and its file is removed.
   const bad=stagedMusic();bad.files.getDownloadUrl=async()=>'https://elsewhere.example/track.mp3';const other=await withMusicFiles(bad.files);other.send('musicAudio',{url:musicUrl});
   assert.match((await other.result()).message.error,/invalid music download address/);assert.equal(bad.calls.deleted.length,1);
+});
+
+test('music links: one shared download, bad files never cached, dead links fetched again, at most six file operations at once',async()=>{
+  // Two pages asking for the same track at once share one download.
+  let release;const shared=stagedMusic();const fetch=shared.files.fetch;shared.files.fetch=async(...args)=>{await new Promise(resolve=>release=resolve);return fetch(...args);};
+  shared.files.getDownloadUrl=async fileId=>'/api/v1/spindle-files/choir/'+fileId;
+  const h=await withMusicFiles(shared.files);h.send('musicAudio',{url:musicUrl},'a');h.send('musicAudio',{url:musicUrl},'b');
+  await new Promise(resolve=>setTimeout(resolve,5));release();
+  for(let i=0;i<200 && h.sent.filter(item=>item.message.result).length<2;i++)await new Promise(resolve=>setTimeout(resolve,1));
+  assert.equal(shared.calls.fetches.length,1);assert.equal(h.sent.filter(item=>item.message.result?.downloadUrl).length,2);
+  // A file that is not an MP3 is refused, removed and not cached.
+  const bad=stagedMusic(new Uint8Array([0x3c,0x68,0x74,0x6d,0x6c]));bad.files.getDownloadUrl=async fileId=>'/api/v1/spindle-files/choir/'+fileId;
+  const badHarness=await withMusicFiles(bad.files);badHarness.send('musicAudio',{url:musicUrl});
+  assert.match((await badHarness.result()).message.error,/not a valid MP3/);assert.equal(bad.calls.deleted.length,1);
+  // A cached link whose file expired is fetched again instead of being handed out.
+  const expiring=stagedMusic();let gone=false;expiring.files.getDownloadUrl=async fileId=>{if(gone)throw new Error('File not found');return '/api/v1/spindle-files/choir/'+fileId;};
+  const e=await withMusicFiles(expiring.files);e.send('musicAudio',{url:musicUrl},'one');await e.result();
+  gone=true;e.send('musicAudio',{url:musicUrl},'two');
+  for(let i=0;i<200 && !e.sent.some(item=>item.message.id==='two' && (item.message.result || item.message.error));i++)await new Promise(resolve=>setTimeout(resolve,1));
+  assert.equal(expiring.calls.fetches.length,2,'the expired copy is fetched again');
+  // Six tracks download at once at most.
+  let active=0,peak=0;const many=stagedMusic();const plain=many.files.fetch;many.files.fetch=async(...args)=>{active++;peak=Math.max(peak,active);await new Promise(resolve=>setTimeout(resolve,10));active--;return plain(...args);};
+  many.files.getDownloadUrl=async fileId=>'/api/v1/spindle-files/choir/'+fileId;
+  const m=await withMusicFiles(many.files);for(let i=0;i<9;i++)m.send('musicAudio',{url:musicUrl.replace('Jazz%20Brunch','Track'+i)},'t'+i);
+  for(let i=0;i<500 && m.sent.filter(item=>item.message.result || item.message.error).length<9;i++)await new Promise(resolve=>setTimeout(resolve,2));
+  assert.ok(peak<=6,'peak '+peak);
 });
 
 test('music file downloads accept octet-stream MP3s and preserve every byte across host chunk and base64 boundaries',async()=>{
