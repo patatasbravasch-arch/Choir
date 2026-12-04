@@ -370,6 +370,7 @@ async function harness(mixerPreferences,mobile=false){
     set playbackRate(value){const limit=state.audioLimits||{min:0.0625,max:16};if(!(value>=limit.min && value<=limit.max))throw new RangeError(`playbackRate ${value} is not supported`);this._rate=value;this.rates.push(value);}
     play(){
       if(this.loop && state.bedPlayError)return Promise.reject(Object.assign(new Error('Playback requires a user gesture'),{name:'NotAllowedError'}));
+      if(this.loop && state.bedPlayAbort)return Promise.reject(Object.assign(new Error('The play() request was interrupted by a call to pause()'),{name:'AbortError'}));
       this.paused=false;this.playedAt=Date.now();this.onloadedmetadata?.();
       if(this.loop && state.bedDecodeError)setTimeout(()=>{this.paused=true;this.onerror?.();},2);
       if(!state.blockAudio)setTimeout(()=>{this.currentTime=20;this.endedAt=Date.now();this.onended?.();},2);return Promise.resolve();
@@ -506,6 +507,7 @@ async function harness(mixerPreferences,mobile=false){
         else if(request.action==='plan')result=validatePlan({segments:speechSourceUnits(request.input.transcript).map(unit=>({
           text:unit.text,speaker:unit.kind==='narration'?'Narrator':unit.text.includes('Wait')?'Guard':state.leadSpeaker || 'Mira',voice:unit.kind==='narration'?'n':unit.text.includes('Wait')?'g':'m',style:unit.kind==='dialogue'?'Warm':''
         }))},request.input.transcript,request.input.config);
+        if(state.planGuessed && result)result={...result,guessed:state.planGuessed};
         backend({namespace:'choir',id:request.id,result});
       },2);
     }};
@@ -728,6 +730,154 @@ test('the drawer starts without branch badges or branch metadata requests',async
   h.state.branchLookupFails=true;await h.reload();await h.plan();assert.equal(h.state.branchLookups ?? 0,0);
   assert.equal(h.synthesis.length,0);
  }finally{await h.close();}
+});
+
+test('Retry save after returning to a chat keeps the preferences changed in another chat meanwhile',async()=>{
+  const h=await harness();try{
+    h.store.set('chat:chat-b',structuredClone(h.store.get('chat:chat-a')));
+    const edit=(name,value)=>{h.$(name).value=value;h.$(name).dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));};
+    h.state.failConfigSave=true;edit('prefetch','2');await until(()=>h.$('saveState').textContent.includes('Save failed'));
+    h.state.active='chat-b';h.subscriptions.get('chat.active')();await until(()=>h.$('saveState').textContent==='Saved settings restored');
+    h.state.failConfigSave=false;edit('defaultAccent','General American English');await until(()=>h.$('saveState').textContent==='Saved automatically');
+    assert.equal(h.store.get('settings:global').defaultAccent,'General American English');
+    h.state.active='chat-a';h.subscriptions.get('chat.active')();await until(()=>h.$('saveState').textContent.includes('Retry save'));
+    assert.equal(h.$('defaultAccent').value,'General American English','the editors show the current preference');assert.equal(h.$('prefetch').value,'2','and the edit that was not saved');
+    h.$('save').click();await until(()=>h.$('saveState').textContent==='Settings saved');
+    assert.equal(h.store.get('settings:global').defaultAccent,'General American English');assert.equal(h.store.get('chat:chat-a').prefetch,2);
+  }finally{await h.close();}
+});
+
+test('Save never writes this chat\'s cast into a chat opened while it was saving',async()=>{
+  const h=await harness();try{
+    const original=structuredClone(h.store.get('chat:chat-a'));
+    h.store.set('chat:chat-b',{...structuredClone(original),fixed:original.fixed.map(actor=>({...actor,speaker:actor.speaker==='Mira'?'Other lead':actor.speaker}))});
+    h.state.configDelay=60;h.$('chunk').value='8000';h.$('chunk').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));
+    h.$('save').click();await new Promise(resolve=>setTimeout(resolve,10));
+    h.state.active='chat-b';h.subscriptions.get('chat.active')();await until(()=>h.$('saveState').textContent==='Saved settings restored');
+    await new Promise(resolve=>setTimeout(resolve,300));
+    assert.deepEqual(h.store.get('chat:chat-b').fixed.map(actor=>actor.speaker),original.fixed.map(actor=>actor.speaker==='Mira'?'Other lead':actor.speaker));
+    assert.equal(h.$('fixed').children[2].querySelector('input').value,'Other lead');assert.equal(h.store.get('chat:chat-a').chunk,8000);
+  }finally{await h.close();}
+});
+
+test('an edit made while a chat is still loading is saved once it has loaded',async()=>{
+  const h=await harness();const plainFetch=globalThis.fetch;try{
+    h.store.set('chat:chat-b',structuredClone(h.store.get('chat:chat-a')));
+    let release=null;globalThis.fetch=async(url,options)=>{if(String(url).endsWith('/tts-connections?limit=200') && !release)await new Promise(resolve=>release=resolve);return plainFetch(url,options);};
+    h.state.active='chat-b';h.subscriptions.get('chat.active')();await until(()=>release);
+    h.$('prefetch').value='3';h.$('prefetch').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));
+    assert.match(h.$('saveState').textContent,/Loading this chat/);
+    globalThis.fetch=plainFetch;release();
+    await until(()=>h.store.get('chat:chat-b').prefetch===3);assert.equal(h.$('prefetch').value,'3');
+  }finally{globalThis.fetch=plainFetch;await h.close();}
+});
+
+test('a small screen draws the mixer inside it but keeps the position saved by another device',async()=>{
+  const h=await harness({master:0.4,channels:{},x:2000,y:1500,collapsed:false});try{
+    const mixer=document.querySelector('[data-choir-mixer]');h.$('showMixer').click();
+    assert.ok(parseFloat(mixer.style.left)<=1024 && parseFloat(mixer.style.top)<=768,mixer.style.left+' '+mixer.style.top);
+    setRange(h,mixer.querySelector('[aria-label="Master volume"]'),'0.5');await until(()=>savedMixer(h)?.master===0.5);
+    assert.equal(savedMixer(h).x,2000);assert.equal(savedMixer(h).y,1500);
+    // A drag saves a new position, starting from where the mixer is drawn.
+    const header=mixer.firstChild,left=parseFloat(mixer.style.left);
+    header.dispatchEvent(new h.dom.window.MouseEvent('pointerdown',{bubbles:true,clientX:200,clientY:200}));header.dispatchEvent(new h.dom.window.MouseEvent('pointermove',{bubbles:true,clientX:150,clientY:150}));header.dispatchEvent(new h.dom.window.MouseEvent('pointerup',{bubbles:true}));
+    await until(()=>savedMixer(h)?.x!==2000);assert.equal(savedMixer(h).x,left-50);
+  }finally{await h.close();}
+});
+
+test('deleting a message removes its saved audio',async()=>{
+  const h=await harness();try{
+    await h.plan();await h.play();assert.ok(await recordingFor(h.message.content));
+    h.events.get('MESSAGE_DELETED')({chatId:'chat-a',messageId:h.message.id});
+    let gone=false;for(let i=0;i<100 && !gone;i++){await tick();gone=!(await recordingFor(h.message.content));}
+    assert.ok(gone,'the recording is deleted');
+  }finally{await h.close();}
+});
+
+test('the mixer shows the sound, playback and save problems the drawer shows, also while closed',async()=>{
+  const h=await harness({master:1,channels:{},x:50,y:100,collapsed:false});try{
+    const mixer=document.querySelector('[data-choir-mixer]'),notice=()=>mixer.querySelector('.cm-notice');
+    h.$('showMixer').click();assert.equal(notice().hidden,true);
+    await configureFoley(h);h.state.bedPlayError=true;h.message.content='Rain drummed on the roof. She listened.';await h.plan();await h.play();
+    assert.match(notice().textContent,/Ambience skipped/);assert.equal(notice().hidden,false);assert.equal(notice().getAttribute('role'),'status');
+    // Closed, the mixer is ringed and its button says what went wrong.
+    mixer.querySelector('[aria-label="Collapse Choir voice mixer"]').click();
+    assert.equal(mixer.dataset.notice,'true');assert.match(mixer.querySelector('[aria-label="Open Choir voice mixer"]').title,/Ambience skipped/);
+    h.$('showMixer').click();h.state.bedPlayError=false;
+    // A playback error is named there too.
+    h.message.content='At dawn. "Hello." "Wait." The gate closed.';await h.plan();
+    h.state.failVoice='g';await h.click('play',text=>text.includes('Completed passages were retained'));h.state.failVoice=null;
+    assert.match(notice().textContent,/Completed passages were retained/);assert.equal(notice().dataset.error,'true');
+    // A save that fails is named there, and goes once a save succeeds.
+    h.state.failConfigSave=true;h.$('prefetch').value='2';h.$('prefetch').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));
+    await until(()=>/Save failed/.test(notice().textContent));
+    h.state.failConfigSave=false;h.$('save').click();await until(()=>!/Save failed/.test(notice().textContent));
+  }finally{h.state.failVoice=null;h.state.failConfigSave=false;await h.close();}
+});
+
+test('character speed controls follow the master speed while the drawer is out of the page',async()=>{
+  const h=await harness();try{
+    await h.plan();const parent=h.root.parentNode;h.root.remove();
+    setRange(h,document.querySelector('[aria-label="Playback speed in mixer"]'),'1.5');
+    parent.append(h.root);
+    assert.equal(document.querySelector('[aria-label="Mira speed value"]').value,'1.50');
+  }finally{await h.close();}
+});
+
+test('character accent fields show the Default accent as it is typed',async()=>{
+  const h=await harness();try{
+    const accents=()=>[...h.root.querySelectorAll('input')].filter(input=>/^(?:e\.g\. Irish|Default: )/.test(input.placeholder));
+    const count=accents().length;assert.ok(count>=2,String(count));
+    const type=value=>{h.$('defaultAccent').value=value;h.$('defaultAccent').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));};
+    type('General American English');assert.equal(accents().length,count);
+    assert.ok(accents().every(input=>input.placeholder==='Default: General American English'),accents().map(input=>input.placeholder).join(' | '));
+    type('');assert.ok(accents().every(input=>input.placeholder==='e.g. Irish, light Dublin accent'));
+  }finally{await h.close();}
+});
+
+test('the heuristic asks for no sound choices for a reply it cannot cast',async()=>{
+  const h=await harness();try{
+    await configureFoley(h);h.$('plannerMode').value='heuristic';h.$('plannerMode').dispatchEvent(new h.dom.window.Event('change'));
+    await h.click('latest',text=>text.includes('No LLM request was made'));await new Promise(resolve=>setTimeout(resolve,30));
+    assert.deepEqual(h.requests.map(request=>request.action),[]);
+    h.message.content='Rain drummed on the roof.';await h.plan();assert.ok(h.requests.some(request=>request.action==='sfx'),'a reply it casts still gets its sounds');
+  }finally{await h.close();}
+});
+
+test('Previous during Replay steps over a character set to No voice',async()=>{
+  const h=await harness();try{
+    await h.plan();await h.play();h.$('showMixer').click();document.querySelector('[aria-label="Guard no voice"]').click();
+    h.state.blockAudio=true;
+    const live=()=>voices(h).findLast(audio=>!audio.paused && !audio.done && audio.playedAt);
+    const reach=async speaker=>{await until(()=>h.$('status').textContent.endsWith(': '+speaker) && live());};
+    const finish=()=>{const audio=live();audio.done=true;audio.onended();};
+    [...h.$('messages').querySelectorAll('button')].find(button=>button.textContent==='Replay').click();
+    await reach('Narrator');finish();await reach('Mira');finish();await reach('Narrator');
+    h.$('previous').click();await reach('Mira');
+    assert.match(h.$('status').textContent,/: Mira$/,'back to Mira, past the silent Guard');
+  }finally{h.state.blockAudio=false;await h.close();}
+});
+
+test('a page going away cancels the requests it was still waiting for',async()=>{
+  const h=await harness();try{
+    h.state.held=true;h.$('latest').click();await until(()=>h.requests.some(request=>request.action==='plan'));
+    const id=h.requests.find(request=>request.action==='plan').id;
+    h.dom.window.dispatchEvent(new h.dom.window.Event('pagehide'));
+    assert.ok(h.requests.some(request=>request.action==='cancel' && request.id===id));
+  }finally{h.state.held=false;await h.close();}
+});
+
+test('skipping to the next paragraph while its speech is being prepared keeps that request instead of paying again',async()=>{
+  const h=await harness();try{
+    h.$('prefetch').value='1';h.$('prefetch').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));await until(()=>h.$('saveState').textContent==='Saved automatically');
+    h.state.blockAudio=true;h.state.holdSynthesisAt=2;const api=globalThis.__CHOIR_API__;
+    const first=api.playParagraph({text:'The road was quiet.',nextText:'Dawn broke over the road.'}).catch(error=>error);
+    await until(()=>h.synthesis.length===2);assert.match(h.synthesis[1].text,/Dawn broke/);
+    h.state.blockAudio=false;const second=api.playParagraph({text:'Dawn broke over the road.'});
+    await new Promise(resolve=>setTimeout(resolve,30));assert.equal(h.state.aborted,0,'the request was not cancelled');
+    h.state.releaseSynthesis();await second;await first;
+    assert.equal(h.synthesis.filter(input=>/Dawn broke/.test(input.text)).length,1);
+  }finally{h.state.blockAudio=false;h.state.releaseSynthesis?.();await h.close();}
 });
 
 test('autosave hides the manual save button and exposes a working retry only after storage failure',async()=>{
@@ -1844,6 +1994,58 @@ test('music tracks download one at a time in the order heard, once per track, an
  }finally{h.state.blockAudio=false;h.state.holdMusicAudio=false;for(const release of h.state.heldMusicAudio?.splice(0) || [])release();await h.close();}
 });
 
+test('Stop with Loop music on cancels music tracks still waiting to download',async()=>{
+ const h=await harness();try{
+  await turnOnMusic(h);await toggle(h,'loopMusic',true);h.state.musicTitles={Dark:'Crypto',Bright:'Sunrise'};h.state.holdMusicAudio=true;
+  h.message.content='Night fell. "Hello." Dawn broke. "Wait."';await h.plan();h.state.blockAudio=true;h.$('play').click();
+  await until(()=>musicAsks(h).length===1);
+  h.$('stop').click();h.state.holdMusicAudio=false;for(const release of h.state.heldMusicAudio.splice(0))release();
+  await new Promise(resolve=>setTimeout(resolve,40));
+  assert.deepEqual(h.requests.filter(request=>request.action==='music').map(request=>request.input.feels[0]),['Dark'],'the second track is never chosen');
+  assert.equal(musicAsks(h).length,1);
+ }finally{h.state.blockAudio=false;h.state.holdMusicAudio=false;for(const release of h.state.heldMusicAudio?.splice(0) || [])release();await h.close();}
+});
+
+test('after skipping ahead, the music in effect downloads before tracks already passed',async()=>{
+ const h=await harness();try{
+  await turnOnMusic(h);h.state.musicTitles={Dark:'Crypto',Intense:'Storm',Bright:'Sunrise'};h.state.holdMusicAudio=true;
+  h.message.content='Night fell. "Hello." The storm broke. "Wait." Dawn broke. "Go."';await h.plan();h.state.blockAudio=true;h.$('play').click();
+  await until(()=>musicAsks(h).length===1);
+  // Skip to the last spoken block, past the storm's music.
+  for(let step=0;step<5;step++){document.querySelector('[data-choir-action="next"]').click();await new Promise(resolve=>setTimeout(resolve,15));}
+  await new Promise(resolve=>setTimeout(resolve,30));
+  h.state.holdMusicAudio=false;for(const release of h.state.heldMusicAudio.splice(0))release();
+  await until(()=>musicAsks(h).length>=2);
+  assert.ok(musicAsks(h)[1].input.url.endsWith('Sunrise.mp3'),musicAsks(h).map(request=>request.input.url.split('/').pop()).join(', '));
+ }finally{h.state.blockAudio=false;h.state.holdMusicAudio=false;for(const release of h.state.heldMusicAudio?.splice(0) || [])release();await h.close();}
+});
+
+test('ambience tries its exact words in every length before dropping a word',async()=>{
+ const h=await harness();try{
+  await configureFoley(h);h.state.noShortBeds=true;h.state.soundCues={cues:[],ambience:[{segment:0,trigger:'Rain drummed',query:'heavy rain thunder'}],music:[]};
+  h.message.content='Rain drummed on the roof. She listened.';await h.plan();await h.play();
+  const searches=h.requests.filter(request=>request.action==='freesound' && request.input.kind==='ambience').map(request=>request.input.query+'@'+request.input.filter);
+  assert.deepEqual(searches,['heavy rain thunder@duration:[10 TO 60]','heavy rain thunder@duration:[10 TO 120]']);
+ }finally{await h.close();}
+});
+
+test('pausing just as a bed starts keeps the bed and shows no error',async()=>{
+ const h=await harness();try{
+  await configureFoley(h);h.state.bedPlayAbort=true;h.message.content='Rain drummed on the roof. She listened.';await h.plan();
+  h.state.blockAudio=true;h.$('play').click();await until(()=>beds(h).length===1);await new Promise(resolve=>setTimeout(resolve,20));
+  assert.doesNotMatch(h.$('sfxStatus').textContent,/skipped/);assert.equal(h.$('sfxStatus').hidden,true);
+ }finally{h.state.blockAudio=false;await h.close();}
+});
+
+test('a clip never waits on audio output that cannot start: it plays at browser volume after a moment',async()=>{
+ const originalContext=globalThis.AudioContext;
+ globalThis.AudioContext=class{state='suspended';sampleRate=24000;currentTime=0;resume(){return new Promise(()=>{});}async close(){}createGain(){return {gain:{value:1},connect(){},disconnect(){}};}createMediaElementSource(){return {connect(){},disconnect(){}};}createMediaStreamDestination(){return {stream:{getTracks:()=>[]}};}};
+ const h=await harness();try{
+  h.message.content='She listened.';await h.plan();const started=Date.now();await h.play();
+  assert.ok(Date.now()-started<6000,'playback finished');assert.ok(voices(h).length>=1);
+ }finally{await h.close();globalThis.AudioContext=originalContext;}
+});
+
 test('a music marker proxies the chosen incompetech track under speech with its credit and follows the Music slider and pause',async()=>{
  const h=await harness();try{
   h.$('showMixer').click();assert.equal(document.querySelector('[aria-label="Music volume"]').value,'1');assert.equal(h.$('music').getAttribute('aria-pressed'),'false');
@@ -1862,7 +2064,9 @@ test('a music marker proxies the chosen incompetech track under speech with its 
   h.$('stop').click();h.$('music').click();await until(()=>h.store.get('chat:chat-a').enableMusic===true);
   const musicRequests=()=>h.requests.filter(request=>request.action==='music').length;
   h.state.blockAudio=false;h.state.bedPlayError=true;await h.play();assert.match(h.$('sfxStatus').textContent,/Music skipped \(Dark, Soundtrack\): Browser blocked background audio/);
-  h.state.bedPlayError=false;h.state.bedDecodeError=true;await h.play();assert.equal(musicRequests(),1);await until(()=>/Music skipped \(Dark, Soundtrack\): Browser could not play the incompetech track/.test(h.$('sfxStatus').textContent));
+  // Speech is held until the bed reports its decode error: a reply already over drops its bed.
+  h.state.bedPlayError=false;h.state.bedDecodeError=true;h.state.blockAudio=true;h.$('play').click();await until(()=>/Music skipped \(Dark, Soundtrack\): Browser could not play the incompetech track/.test(h.$('sfxStatus').textContent));assert.equal(musicRequests(),1);
+  h.$('stop').click();h.state.blockAudio=false;
   h.state.bedDecodeError=false;await h.play();assert.equal(musicRequests(),2);assert.match(beds(h).at(-1).src,/^blob:/);
  }finally{await h.close();}
 });
@@ -2000,6 +2204,15 @@ test('Cue loads the next paragraph bed early and the hand-off reuses that load',
   await until(()=>beds(h).length===1 && !beds(h)[0].paused);
   assert.equal(h.state.bedFetches.length,1);assert.equal(h.requests.filter(request=>request.action==='freesound').length,1);
  }finally{await h.close();await first;}
+});
+
+test('Cue downloads the next paragraph\'s music track ahead, not only its title',async()=>{
+ const h=await harness();try{
+  await toggle(h,'enableMusic',true);h.$('prefetch').value='1';h.$('prefetch').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));await until(()=>h.$('saveState').textContent==='Saved automatically');await h.reload();
+  h.state.musicTitles={Dark:'Crypto',Bright:'Sunrise'};
+  await globalThis.__CHOIR_API__.playParagraph({text:'The road was quiet.',nextText:'Dawn broke over the road.'});
+  await until(()=>h.requests.some(request=>request.action==='musicAudio' && request.input.url.endsWith('Sunrise.mp3')));
+ }finally{await h.close();}
 });
 
 test('Cue prefetch names the music chosen for the current paragraph before it starts',async()=>{
@@ -2513,6 +2726,22 @@ test('an unpatched OpenRouter relay keeps Fish voices model-specific and uses se
   assert.ok(h.synthesis.every(request=>!request.parameters.turns && /^[1-4]{32}$/.test(request.voice)));
   assert.equal(h.synthesis[0].text,'[Calm] At dawn.');assert.equal(h.synthesis[0].parameters.instructions,undefined);
  }finally{await h.close();}
+});
+
+test('grouped speech stopped part-way resumes from its saved point instead of starting over',async()=>{
+  const h=await fishGroupingHarness();try{
+    const saved=h.store.get('chat:chat-a');saved.chunk=80;h.store.set('chat:chat-a',saved);await h.reload();
+    h.message.content='At dawn the old gate creaked open, slow and heavy. "Hello there, traveller, you are very late tonight." "Wait for me by the well, then." The gate closed behind them both.';
+    await h.plan();h.state.blockAudio=true;h.$('play').click();
+    await until(()=>voices(h).some(audio=>!audio.paused));await new Promise(resolve=>setTimeout(resolve,60));
+    h.$('stop').click();await new Promise(resolve=>setTimeout(resolve,60));
+    let recording=null;for(let i=0;i<50 && !recording?.signature;i++){await tick();recording=await recordingFor(h.message.content);}
+    assert.ok(recording?.signature,'the recording saved during playback keeps its signature');
+    const groups=recording.segments.length;assert.ok(groups>=2,String(groups));
+    h.state.blockAudio=false;h.store.set('position:chat-a',{messageId:h.message.id,content:h.message.content,passage:3,chunk:0,seconds:0,complete:false});
+    const before=voices(h).length;h.$('play').click();await tick();await until(()=>h.$('status').textContent.includes('Playback finished'));
+    assert.ok(voices(h).length-before<groups,`resumed playback played ${voices(h).length-before} of ${groups} clips`);
+  }finally{h.state.blockAudio=false;await h.close();}
 });
 
 test('optional Fish grouping sends four turns in one request and cached replay makes no new calls',async()=>{
@@ -3068,7 +3297,8 @@ test('slow recording commits never gate speech, prefetch or subsequent passages,
   try{
     await h.plan();commits=holdRecordingCommits();h.$('play').click();
     await until(()=>h.audios.length===4 && h.audios.every(audio=>audio.endedAt));
-    assert.equal(h.synthesis.length,4);await until(()=>commits.held.length>=4);
+    // Saves asked for while one is still committing wait and become one save of the latest state.
+    assert.equal(h.synthesis.length,4);await until(()=>commits.held.length>=1);await new Promise(resolve=>setTimeout(resolve,150));assert.ok(commits.held.length<=2,String(commits.held.length));
     commits.restore();commits.release();
     await until(()=>h.$('status').textContent.includes('Playback finished'));
     const saved=await recordingFor(h.message.content);
@@ -4720,6 +4950,20 @@ test('the speaker choice never offers a merged unison label, and a rejected choi
   choice.value='Nobody known';choice.dispatchEvent(new h.dom.window.Event('change',{bubbles:true}));
   await until(()=>/needs a voice|Nobody known/.test(h.$('status').textContent));
   assert.equal(choice.value,'Levi');
+ }finally{await h.close();}
+});
+
+test('the speaker choice leaves out characters with no voice for the block, keeps focus, and keeps the note about guessed lines',async()=>{
+ const h=await harness();try{
+  const saved=structuredClone(h.store.get('chat:chat-a'));saved.fixed[1].voice='';h.store.set('chat:chat-a',saved);await h.reload();
+  h.message.content='The hall fell silent. "Hello," Mira said. "Wait," the guard said.';h.state.planGuessed=1;await h.plan();
+  const choice=()=>h.$('preview').querySelector('select[aria-label="Speaker of block 2"]');
+  assert.ok(![...choice().options].some(option=>option.value==='You'),[...choice().options].map(option=>option.value).join());
+  assert.ok(h.$('preview').querySelector('[data-choir-guessed]'));
+  choice().focus();choice().value='Guard';choice().dispatchEvent(new h.dom.window.Event('change',{bubbles:true}));
+  await until(()=>h.$('status').textContent.startsWith('Block 2 is now read by Guard'));
+  assert.equal(h.dom.window.document.activeElement,choice(),'focus stays on the speaker choice of the same block');
+  assert.ok(h.$('preview').querySelector('[data-choir-guessed]'),'the note about guessed lines stays');
  }finally{await h.close();}
 });
 

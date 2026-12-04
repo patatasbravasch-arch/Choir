@@ -453,7 +453,8 @@ function textGenerationOptions(connection,parameters){
 
 // Some models (OpenAI reasoning models, for example) accept only their default
 // temperature. Retry once without it, then leave it out for that connection.
-const defaultTemperatureOnly = new Set();
+// Remembered per connection and model: the same connection switched to another model is asked afresh.
+const defaultTemperatureOnly = new Set(), temperatureKey = request => JSON.stringify([request.connection_id, request.model]);
 const rejectsTemperature = error => /temperature/i.test(error?.message || '') && /unsupported|not supported|does not support|only the default|not allowed|invalid/i.test(error?.message || '');
 async function generateRaw({ choirPurpose: purpose = 'LLM call', ...request }) {
   // Every attempt is reported to Paranoid mode's planner call log.
@@ -470,12 +471,12 @@ async function generateRaw({ choirPurpose: purpose = 'LLM call', ...request }) {
   };
   const withoutTemperature = () => { const { temperature, ...parameters } = request.parameters; return { ...request, parameters }; };
   const adjustable = request.parameters?.temperature !== undefined;
-  if (adjustable && defaultTemperatureOnly.has(request.connection_id)) return send(withoutTemperature());
+  if (adjustable && defaultTemperatureOnly.has(temperatureKey(request))) return send(withoutTemperature());
   try {
     return await send(request);
   } catch (error) {
     if (!adjustable || request.signal?.aborted || !rejectsTemperature(error)) throw error;
-    defaultTemperatureOnly.add(request.connection_id);
+    defaultTemperatureOnly.add(temperatureKey(request));
     return send(withoutTemperature());
   }
 }
@@ -567,24 +568,55 @@ const MUSIC_MAX_BYTES=25*1024*1024;
 // the inline copy (a track as about 10 MB of text, rebuilt and decoded in the page) is what failed.
 // Lumiverse keeps a file 30 minutes after its last use, so a track asked for again within 20
 // minutes is the same file. Only the user who fetched it may download it, hence the user in the key.
-const MUSIC_LINK_REUSE_MS=20*60*1000,musicLinks=new Map();
+const MUSIC_LINK_REUSE_MS=20*60*1000,musicLinks=new Map(),musicLinkLoads=new Map();
+// Lumiverse refuses a ninth file operation in flight for an extension, across all its users:
+// Choir keeps to six, and a seventh waits for a slot to be handed over.
+const FILE_SLOTS=6,fileSlotWaiters=[];let fileSlotsUsed=0;
+async function withFileSlot(run){
+  if(fileSlotsUsed<FILE_SLOTS)fileSlotsUsed++;else await new Promise(resolve=>fileSlotWaiters.push(resolve));
+  try{return await run();}finally{const next=fileSlotWaiters.shift();if(next)next();else fileSlotsUsed--;}
+}
+const settleOrAbort=(promise,signal)=>!signal?promise:signal.aborted?Promise.reject(signal.reason):new Promise((resolve,reject)=>{
+  const stop=()=>reject(signal.reason);signal.addEventListener('abort',stop,{once:true});
+  promise.then(value=>{signal.removeEventListener('abort',stop);resolve(value);},error=>{signal.removeEventListener('abort',stop);reject(error);});
+});
+const dropMusicFile=(fileId,userId)=>{if(fileId)void withFileSlot(()=>spindle.files.delete(fileId,userId)).catch(()=>{});};
 async function musicDownloadLink(url,userId,signal,refresh){
   for(const [key,entry] of musicLinks)if(Date.now()-entry.usedAt>MUSIC_LINK_REUSE_MS)musicLinks.delete(key);
-  const key=JSON.stringify([userId || '',url]),kept=musicLinks.get(key);
-  if(kept && !refresh){kept.usedAt=Date.now();return {downloadUrl:kept.downloadUrl,size:kept.size};}
-  const files=spindle.files,file=await files.fetch(url,{userId,fileName:'Choir-music.mp3',maxBytes:MUSIC_MAX_BYTES,timeoutMs:60000,signal});
+  const key=JSON.stringify([userId || '',url]),files=spindle.files;
+  // A page that could not use the link asks again with refresh: that copy is gone or bad.
+  if(refresh){const stale=musicLinks.get(key);musicLinks.delete(key);dropMusicFile(stale?.fileId,userId);}
+  const kept=musicLinks.get(key);
+  if(kept){
+    // Asking for the address again renews the file's 30 minutes, and fails if it has expired.
+    try{const downloadUrl=await withFileSlot(()=>files.getDownloadUrl(kept.fileId,userId));kept.usedAt=Date.now();return {downloadUrl,size:kept.size};}
+    catch{if(musicLinks.get(key)===kept)musicLinks.delete(key);}
+  }
+  // Pages asking for the same track at once share one download; a page that gives up does not
+  // cancel it for the others, and the finished copy is kept for the next request.
+  let load=musicLinkLoads.get(key);
+  if(!load){load=fetchMusicLink(key,url,userId).finally(()=>musicLinkLoads.delete(key));musicLinkLoads.set(key,load);}
+  return settleOrAbort(load,signal);
+}
+async function fetchMusicLink(key,url,userId){
+  const files=spindle.files,stop=new AbortController(),timer=setTimeout(()=>stop.abort(new Error('The music download timed out.')),90000);
+  let file;
   try{
-    signal.throwIfAborted();
+    file=await withFileSlot(()=>files.fetch(url,{userId,fileName:'Choir-music.mp3',maxBytes:MUSIC_MAX_BYTES,timeoutMs:60000,signal:stop.signal}));
     if(!file?.fileId || !Number.isSafeInteger(file.size) || file.size<4 || file.size>MUSIC_MAX_BYTES)throw new Error('Invalid or oversized music download (25 MB limit).');
-    const downloadUrl=await files.getDownloadUrl(file.fileId,userId);
-    signal.throwIfAborted();
+    // The first bytes must be an MP3 before any page is sent to the file.
+    const head=await withFileSlot(()=>files.readChunk({fileId:file.fileId},0,userId));
+    if(!(head?.data instanceof Uint8Array) || !musicMp3Header(head.data))throw new Error('The music download is not a valid MP3 file.');
+    const downloadUrl=await withFileSlot(()=>files.getDownloadUrl(file.fileId,userId));
     if(typeof downloadUrl!=='string' || !/^\/(?!\/)/.test(downloadUrl))throw new Error('Lumiverse returned an invalid music download address.');
-    musicLinks.set(key,{downloadUrl,size:file.size,usedAt:Date.now()});
+    const previous=musicLinks.get(key);
+    musicLinks.set(key,{downloadUrl,size:file.size,fileId:file.fileId,usedAt:Date.now()});
+    if(previous && previous.fileId!==file.fileId)dropMusicFile(previous.fileId,userId);
     return {downloadUrl,size:file.size};
   }catch(error){
-    if(file?.fileId)try{await files.delete(file.fileId,userId);}catch{}
+    dropMusicFile(file?.fileId,userId);
     throw error;
-  }
+  }finally{clearTimeout(timer);}
 }
 async function downloadMusicAudio(url,userId,signal){
   // Incompetech labels its MP3 files application/octet-stream. The transparent
@@ -604,13 +636,13 @@ async function downloadMusicAudio(url,userId,signal){
   }
   let file;
   try{
-    file=await files.fetch(url,{userId,fileName:'Choir-music.mp3',maxBytes:MUSIC_MAX_BYTES,timeoutMs:60000,signal});
+    file=await withFileSlot(()=>files.fetch(url,{userId,fileName:'Choir-music.mp3',maxBytes:MUSIC_MAX_BYTES,timeoutMs:60000,signal}));
     signal.throwIfAborted();
     if(!file?.fileId || !Number.isSafeInteger(file.size) || file.size<4 || file.size>MUSIC_MAX_BYTES)throw new Error('Invalid or oversized music download (25 MB limit).');
     const parts=[];let offset=0,carry=new Uint8Array();
     while(offset<file.size){
       signal.throwIfAborted();
-      const chunk=await files.readChunk({fileId:file.fileId},offset,userId);
+      const chunk=await withFileSlot(()=>files.readChunk({fileId:file.fileId},offset,userId));
       signal.throwIfAborted();
       const data=chunk?.data;
       if(!(data instanceof Uint8Array) || !data.length || data.length>1024*1024 || chunk.offset!==offset || chunk.size!==file.size || data.length>file.size-offset || chunk.eof!==(offset+data.length===file.size))throw new Error('The music download was incomplete.');
@@ -624,7 +656,7 @@ async function downloadMusicAudio(url,userId,signal){
     }
     if(carry.length)parts.push(btoa(String.fromCharCode(...carry)));
     return {base64:parts.join(''),mimeType:'audio/mpeg'};
-  }finally{if(file?.fileId)try{await files.delete(file.fileId,userId);}catch{}}
+  }finally{if(file?.fileId)try{await withFileSlot(()=>files.delete(file.fileId,userId));}catch{}}
 }
 // The catalog is fetched once per backend process; a failed fetch is retried after a minute, not per cue.
 let musicCatalog, musicCatalogFailedAt = 0;
@@ -829,22 +861,31 @@ async function castCommunityVoices(raw, config, chosen, cast, prefetch) {
 // macro) and cast names to per-user storage, so the choice survives restarts.
 // "auto" appends the instruction through the interceptor; "macro" leaves it to
 // {{choirPrompt}} in the user's preset, so it is never sent twice.
-const injectContexts = new Map(), injectUsers = new Map();
+// Both are bounded: the interceptor runs for every user's every chat. Recently used entries stay.
+const injectContexts = new Map(), injectUsers = new Map(), INJECT_KEPT = 500;
+const remember = (map, key, value) => { map.delete(key); map.set(key, value); if (map.size > INJECT_KEPT) map.delete(map.keys().next().value); };
 const injectContextKey=(userId,chatId)=>JSON.stringify([userId || '',chatId]);
 const injectFile = chatId => `inject/${encodeURIComponent(chatId)}.json`;
 async function loadInjectContext(userId, chatId) {
   if (!chatId) return null;
   const key=injectContextKey(userId,chatId);
-  if (injectContexts.has(key)) return injectContexts.get(key);
-  let info = null;
-  try { info = await spindle.userStorage?.getJson(injectFile(chatId), { fallback: null, ...(userId ? { userId } : {}) }); } catch { return null; }
-  injectContexts.set(key, info);
+  if (injectContexts.has(key)) { const info = injectContexts.get(key); remember(injectContexts, key, info); return info; }
+  let info = null;const storage = spindle.userStorage;
+  if (typeof storage?.read === 'function') {
+    // Only a file that is not there means Off. A storage hiccup is not remembered: the next
+    // reply reads the file again instead of leaving the chat without its casting until a restart.
+    try { info = JSON.parse(await storage.read(injectFile(chatId), userId || undefined)); }
+    catch (error) { if (!(error instanceof SyntaxError) && !/not found|no such file|ENOENT/i.test(String(error?.message || error))) return null; info = null; }
+  } else {
+    try { info = await storage?.getJson(injectFile(chatId), { fallback: null, ...(userId ? { userId } : {}) }); } catch { return null; }
+  }
+  remember(injectContexts, key, info);
   return info;
 }
 const injectionWanted = (info, delivery, generationType) => info?.delivery === delivery && (generationType === undefined || ['normal', 'regenerate', 'swipe'].includes(generationType));
 if (typeof spindle !== 'undefined' && typeof spindle?.registerInterceptor === 'function') {
   spindle.registerInterceptor(async (messages, context) => {
-    if (context?.chatId && context?.userId) injectUsers.set(context.chatId, context.userId);
+    if (context?.chatId && context?.userId) remember(injectUsers, context.chatId, context.userId);
     // Earlier replies keep their blocks in the chat; the model never needs to reread them.
     // A reply cut off mid-note (stopped or truncated) leaves an unclosed block; it goes too.
     const cleaned = messages.map(message => message.role === 'assistant' && typeof message.content === 'string' && message.content.includes('<!--') ? { ...message, content: stripInjectedPlan(message.content) } : message);
@@ -883,23 +924,47 @@ const TRANSFER_PART = 1 << 20;
 const TRANSFER_KEEP_MS = 120000;
 // A reply sent while the page is reconnecting (a phone screen locking, a network change) is
 // dropped by the host. Final replies are kept for two minutes so the page can ask again.
-const FINISHED_KEEP_MS = 120000, finished = new Map();
+const FINISHED_KEEP_MS = 120000, finished = new Map(), RESEND_BYTES = 4 << 20;
 function keepFinished(key, reply) {
   clearTimeout(finished.get(key)?.timer);
   finished.set(key, { reply, timer: setTimeout(() => finished.delete(key), FINISHED_KEEP_MS) });
 }
-const transfers = new Map();let transferCount = 0;
+// Ids carry this backend's start time: after a restart a page still reading an old transfer is
+// told it is gone, never handed parts of another reply that reused its number.
+const transfers = new Map(), TRANSFER_RUN = Date.now().toString(36) + Math.random().toString(36).slice(2, 6), TRANSFER_DONE_MS = 30000;let transferCount = 0;
 function keepTransfer(user, session, text) {
-  const id = String(++transferCount), key = identity(user, session, `transfer:${id}`);
-  const entry = { text, parts: Math.ceil(text.length / TRANSFER_PART), timer: null };
-  const expire = () => { clearTimeout(entry.timer); entry.timer = setTimeout(() => transfers.delete(key), TRANSFER_KEEP_MS); };
+  const id = `${TRANSFER_RUN}-${++transferCount}`, key = identity(user, session, `transfer:${id}`);
+  const entry = { text, parts: Math.ceil(text.length / TRANSFER_PART), timer: null, served: new Set() };
+  // Once every part has been read (a music track can be 35 MB) it goes soon; a lost last part can still be asked again.
+  const expire = () => { clearTimeout(entry.timer); entry.timer = setTimeout(() => transfers.delete(key), entry.served.size === entry.parts ? TRANSFER_DONE_MS : TRANSFER_KEEP_MS); };
   entry.expire = expire; expire(); transfers.set(key, entry);
   return { id, parts: entry.parts, length: text.length };
 }
 
+// The host reports a page whose connection closed (a reload, a closed tab, a phone that locked).
+// A page that comes back sends something within seconds; one that has not after five minutes
+// will not, so its planner, voice and sound requests stop instead of running, and being paid
+// for, until their own time limits.
+const SESSION_GRACE_MS = 5 * 60 * 1000, closingSessions = new Map();
+const sessionKey = (userId, session) => JSON.stringify([userId ?? null, session || '']);
+function sessionClosed(userId, session) {
+  if (!session) return;
+  const key = sessionKey(userId, session);clearTimeout(closingSessions.get(key));
+  const timer = setTimeout(() => {
+    if (closingSessions.get(key) !== timer) return;
+    closingSessions.delete(key);
+    for (const [request, controller] of running) { const [user, page] = JSON.parse(request); if (sessionKey(user, page) === key) controller.abort(); }
+  }, SESSION_GRACE_MS);
+  timer.unref?.();closingSessions.set(key, timer);
+}
+if (typeof spindle !== 'undefined' && typeof spindle?.on === 'function') {
+  try { spindle.on('FRONTEND_SESSION_CLOSED', (payload, userId) => sessionClosed(userId, payload?.frontendSessionId)); } catch {}
+}
 if (typeof spindle !== 'undefined' && spindle?.onFrontendMessage) {
 spindle.onFrontendMessage((message, userId, frontendSessionId) => {
   if (!message || message.namespace !== 'choir' || typeof message.id !== 'string') return;
+  const returning = sessionKey(userId, frontendSessionId);
+  if (closingSessions.has(returning)) { clearTimeout(closingSessions.get(returning)); closingSessions.delete(returning); }
   const key = identity(userId,frontendSessionId,message.id);
   if (message.action === 'cancel') { running.get(key)?.abort(); return; }
   if (running.has(key)) return;
@@ -920,7 +985,7 @@ spindle.onFrontendMessage((message, userId, frontendSessionId) => {
   const kind=backendRequestKind(message.action);
   const timer = setTimeout(() => { send({error:kind==='Planner'
     ? `Planner timed out while ${lastProgress.stage}. ${lastProgress.provider || ''} ${lastProgress.model || ''}. Check this LLM connection in Lumiverse. Speech chunk size does not affect planning.`
-    : `${kind} request timed out while ${lastProgress.stage}. Check the network connection and try again.`}); controller.abort(); },message.action==='testPlanner' || message.action==='cardCast'?60000:(message.action==='plan' || message.action==='planJev' || message.action==='planWithJev')?Math.min(600000,Math.max(1000,Number(message.input?.timeoutMs)||600000)):180000);
+    : `${kind} request timed out while ${lastProgress.stage}. Check the network connection and try again.`}); controller.abort(); },message.action==='testPlanner'?60000:(message.action==='plan' || message.action==='planJev' || message.action==='planWithJev')?Math.min(600000,Math.max(1000,Number(message.input?.timeoutMs)||600000)):180000);
   let jevFailure;
   (async () => {
     const input = message.input || {};
@@ -930,7 +995,7 @@ spindle.onFrontendMessage((message, userId, frontendSessionId) => {
       const info = { delivery: ['auto', 'macro'].includes(input.delivery) ? input.delivery : 'off', cast, sfx: input.sfx === true, ambience: input.ambience === true, skip: input.skip !== false, language: input.language !== false };
       // Chat loads report Off too; a chat that never used the feature needs no file written.
       const saved = await loadInjectContext(userId, input.chatId);
-      injectContexts.set(injectContextKey(userId,input.chatId), info);if (userId) injectUsers.set(input.chatId, userId);
+      remember(injectContexts, injectContextKey(userId,input.chatId), info);if (userId) remember(injectUsers, input.chatId, userId);
       if (info.delivery !== 'off' || (saved?.delivery ?? 'off') !== 'off')
         try { await spindle.userStorage?.setJson(injectFile(input.chatId), info, userId ? { userId } : {}); } catch {}
       send({ result: { interceptor: typeof spindle.registerInterceptor === 'function', macro: typeof spindle.registerMacro === 'function' } }); return;
@@ -939,7 +1004,7 @@ spindle.onFrontendMessage((message, userId, frontendSessionId) => {
       const key = identity(userId, frontendSessionId, `transfer:${input.transfer}`), entry = transfers.get(key), index = input.index;
       if (!entry) throw new Error('This reply is no longer available. Try again.');
       if (!Number.isInteger(index) || index < 0 || index >= entry.parts) throw new Error('Invalid reply part.');
-      entry.expire();
+      entry.served.add(index);entry.expire();
       send({ result: { data: entry.text.slice(index * TRANSFER_PART, (index + 1) * TRANSFER_PART) } }); return;
     }
     // Lets the page tell a long request still running from one a backend restart forgot.
@@ -950,7 +1015,14 @@ spindle.onFrontendMessage((message, userId, frontendSessionId) => {
     if (message.action === 'resend') {
       const ids = Array.isArray(input.ids) ? input.ids.filter(id => typeof id === 'string').slice(0, 200) : [];
       let resent = 0;
-      for (const id of ids) { const kept = finished.get(identity(userId, frontendSessionId, id)); if (kept) { spindle.sendToFrontend(kept.reply, userId, { frontendSessionId }); resent++; } }
+      // The host closes a page's connection once more than 8 MB waits to be sent, which would lose
+      // these replies again: past about 4 MB the rest waits for the page's next check.
+      let bytes = 0;
+      for (const id of ids) {
+        const kept = finished.get(identity(userId, frontendSessionId, id));if (!kept) continue;
+        const size = JSON.stringify(kept.reply).length;if (resent && bytes + size > RESEND_BYTES) break;
+        spindle.sendToFrontend(kept.reply, userId, { frontendSessionId }); resent++; bytes += size;
+      }
       send({ result: { resent } }); return;
     }
     if (message.action === 'ping') {
@@ -1203,7 +1275,13 @@ spindle.onFrontendMessage((message, userId, frontendSessionId) => {
       const url = new URL(String(input.url || ''));
       if (url.protocol !== 'https:' || !/(^|\.)freesound\.org$/.test(url.hostname)) throw new Error('Freesound preview URL is not from freesound.org.');
       // The host checks that the bytes are audio and returns them as base64.
-      const response = await spindle.cors(url.href, { responseType: 'arraybuffer', mediaType: 'audio' });
+      let response;
+      try { response = await spindle.cors(url.href, { responseType: 'arraybuffer', mediaType: 'audio' }); }
+      catch (error) {
+        // Freesound answers a missing file or its rate limit with a web page, which the host refuses before Choir sees the status.
+        if (/only serves audio|received Content-Type/i.test(String(error?.message || error))) throw new Error('Freesound preview unavailable: Freesound answered with an error page instead of audio (a removed sound or its rate limit). Try again later.');
+        throw error;
+      }
       if (controller.signal.aborted) return;
       if (response.status < 200 || response.status >= 300) throw new Error(`Freesound preview HTTP ${response.status}`);
       send({result:{base64:response.body,mimeType:(response.headers?.['content-type'] || 'audio/mpeg').split(';')[0]}}); return;

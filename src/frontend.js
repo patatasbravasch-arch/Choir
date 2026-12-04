@@ -8,6 +8,10 @@ import { createPlayedAudioCapture, playedAudioFilename, createWavArchive } from 
 import { characterDeliveryMode, voiceDelivery, normalizeActingIntensity, ACTING_INTENSITY_LEVELS, normalizeMixerColumns, normalizeMixerVolumeLimits } from './delivery.js';
 import { createDrawerNavigation, DRAWER_UI_CSS } from './drawer-ui.js';
 
+// Saves a playback has batched but not written yet, by recording. Reading or deleting a
+// recording waits for them, so a new Play never starts from an older copy (even after the
+// extension reloads) and a deleted message's audio is not written back afterwards.
+const recordingWrites=new Map();
 const CHOIR_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 12a4.16 4.16 0 0 1-5.62 3.89 3.78 3.78 0 0 1-2.38-3.39 3.42 3.42 0 0 1 2.34-3.38l3.79-1.42a2.89 2.89 0 0 0 1.87-2.7 2 2 0 1 0-4 0v14a2 2 0 1 1-4 0"/><path d="M20 2v4"/><path d="M22 4h-4"/></svg>`;
 const ICON_PLAY = `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="currentColor" stroke="none" style="vertical-align:-2px"><polygon points="6 3 20 12 6 21 6 3"/></svg>`;
 const ICON_NEXT = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="2.5"/><path d="m8 7 7 5-7 5z" fill="currentColor" stroke="currentColor" stroke-linejoin="round"/><path d="M17 8v8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`;
@@ -140,6 +144,9 @@ export async function setup(ctx) {
     .choir-mixer .cm-player{padding:6px 10px;border-bottom:1px solid var(--cm-line);flex-shrink:0}
     .choir-mixer .cm-now{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:3px;min-width:0}
     .choir-mixer .cm-now>div{min-width:0}
+    .choir-mixer .cm-notice{margin:4px 0 0;font-size:11px;line-height:1.35;color:var(--cm-warning);white-space:pre-line;overflow-wrap:anywhere}
+    .choir-mixer .cm-notice[data-error="true"]{color:var(--lumiverse-danger,#ef7878)}
+    .choir-mixer[data-collapsed="true"][data-notice="true"]{box-shadow:0 6px 20px #0005,0 0 0 2px var(--cm-warning)}
     .choir-mixer .cm-caption{display:block;color:var(--cm-muted);font-size:9px;letter-spacing:.09em;text-transform:uppercase;margin-bottom:1px}
     .choir-mixer .cm-speaker{font-size:12px;font-weight:550;margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .choir-mixer .cm-sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
@@ -677,6 +684,8 @@ export async function setup(ctx) {
     });
   }
   function recordingStore(operation,key,value) {
+    const queued=['get','begin','delete'].includes(operation) && recordingWrites.get(key);
+    if(queued)return queued.then(()=>recordingStore(operation,key,value));
     // Storage is optional for playback. A suspended IndexedDB request may still
     // finish later, so keep it running while bounding how long the UI waits.
     const pending=accessRecordingStore(operation,key,value);
@@ -761,7 +770,7 @@ export async function setup(ctx) {
   let controller=null, currentAudio=null, finishAudio=null, objectUrl=null;
   const paragraphPrefetchControllers=new Set();
   // Set while a chat's settings load: the editors are empty or stale until then, so nothing may be saved.
-  let chatLoading=false;
+  let chatLoading=false,refusedWhileLoading=false;
   const defaults = () => ({planner:'',connection:'',decisionConnection:'',styleParam:'',defaultAccent:'',apiBase:'/api/v1',chunk:1800,batchSpeech:false,concurrency:1,plannerTokens:8192,
     prefetch:1,normalizeLoudness:true,skipMeta:true,allowLlmFallback:false,injectPlan:'off',sectionButtons:false,paranoidMode:false,connectionMode:'several',enableMixer:false,singleVoices:{},
     extraVoices:'',ignoredTags:'',useStyle:true,auto:false,autoPlan:false,showAutoPlanAction:false,muteNarrator:false,enableSfx:true,enableAmbience:true,enableMusic:false,loopMusic:false,freesoundApiKey:'',npcPolicy:{mode:'llm',route:'',voice:'',voices:[]},fishVoiceSource:'community',plannerMode:'llm',useFastClassifier:false,useJev:false,jevApiKey:'',jevEndpoint:'https://api.typesafe.ai/v1',planBatchChars:3600,planBatchUnits:24,retention:'forever',readAlong:'off',followNarration:false,actingIntensity:0,casts:{},fixed:[
@@ -811,6 +820,19 @@ export async function setup(ctx) {
   const nowPlaying=document.createElement('div');nowPlaying.className='cm-now';
   const nowText=document.createElement('div'),playbackCaption=document.createElement('span');playbackCaption.className='cm-caption';nowText.append(playbackCaption,speakerLabel);
   const activity=document.createElement('span');activity.className='cm-activity';activity.setAttribute('aria-hidden','true');activity.innerHTML='<i></i><i></i><i></i><i></i>';nowPlaying.append(nowText,activity);
+  // The drawer is out of sight on a phone, so the mixer repeats what went wrong: sounds skipped,
+  // a save that failed, a playback error. A closed mixer shows a ring and names it in its title.
+  const mixerNotice=document.createElement('p');mixerNotice.className='cm-notice';mixerNotice.setAttribute('role','status');mixerNotice.hidden=true;
+  const mixerNotices=new Map();
+  function showMixerNotice(source,text='',error=true){
+    // Progress updates arrive many times a second during playback: nothing changed, nothing is drawn.
+    const known=mixerNotices.get(source);if(text?known?.text===text && known.error===error:!known)return;
+    if(text)mixerNotices.set(source,{text,error});else mixerNotices.delete(source);
+    const shown=[...mixerNotices.values()];mixerNotice.textContent=shown.map(notice=>notice.text).join('\n');mixerNotice.hidden=!shown.length;
+    mixerNotice.dataset.error=String(shown.some(notice=>notice.error));mixer.dataset.notice=String(Boolean(shown.length));
+    if(mixerState.collapsed)collapse.title=mixerCollapsedTitle();
+  }
+  const mixerCollapsedTitle=()=>`Choir voice mixer · click to open, drag to move${mixerNotice.textContent?` · ${mixerNotice.textContent.replace(/\n/g,' ')}`:''}`;
   function showVolume(input,readout,value){const percent=Math.round(Number(value)*100);readout.textContent=`${percent}%`;input.style.setProperty('--choir-level',`${percent/Number(input.max)}%`);input.setAttribute('aria-valuetext',`${percent} percent`);}
   function makeMixerVolume(name,value,readout,onValue,maxVolume=1){
     const root=document.createElement('div');root.className='cm-volume';
@@ -899,7 +921,7 @@ export async function setup(ctx) {
   const speakerSpeedRows=[];
   function paintSpeakerSpeeds(){
     const master=voiceRate();
-    for(let index=speakerSpeedRows.length-1;index>=0;index--)if(!speakerSpeedRows[index].speed.root.isConnected)speakerSpeedRows.splice(index,1);
+    for(let index=speakerSpeedRows.length-1;index>=0;index--)if(!root.contains(speakerSpeedRows[index].speed.root) && !mixer.contains(speakerSpeedRows[index].speed.root))speakerSpeedRows.splice(index,1);
     for(const row of speakerSpeedRows){
       const name=row.inMixer?`${row.speaker} speed in mixer`:`${row.speaker} speed`;
       row.speed.root.querySelector('input[type="range"]').setAttribute('aria-label',name);
@@ -1015,7 +1037,7 @@ export async function setup(ctx) {
   refreshMixerLayoutEditor();
   speedOptions.hidden=!mixerState.layout.speedPresets;speedMixerRow.hidden=!mixerState.layout.speedSlider;gapMixerRow.hidden=!mixerState.layout.gapSlider;
   levelsBody.append(channelTabs,channelsRoot,legend);levels.append(channelsTitle,levelsBody);
-  player.append(nowPlaying,transport,mixerSeek.root);mixerBody.append(player,masterLabel,playbackTuning,autoPlanRow,levels);mixer.append(mixerHeader,mixerBody);document.body.append(mixer);
+  player.append(nowPlaying,transport,mixerSeek.root,mixerNotice);mixerBody.append(player,masterLabel,playbackTuning,autoPlanRow,levels);mixer.append(mixerHeader,mixerBody);document.body.append(mixer);
   unsubs.push(()=>{autoPlanAction?.destroy();autoPlanAction=null;toolbarAutoPlan.remove();});
   function refreshAutoPlanControls(){
     $('drawerAutoPlan').checked=Boolean(config?.autoPlan);$('drawerAutoPlan').disabled=!chatId;
@@ -1111,7 +1133,8 @@ export async function setup(ctx) {
     showFoleyStatus(previous && !previous.includes(warning)?`${previous}\n${warning}`:warning);
   }
   function playBed(layer){
-    try{layer.audio.play().then(syncPlayedAudio).catch(error=>failBed(layer,error));syncPlayedAudio();}catch(error){failBed(layer,error);}
+    // Pausing just as a bed starts rejects its play() with AbortError: that is no failure.
+    try{layer.audio.play().then(syncPlayedAudio).catch(error=>{if(error?.name!=='AbortError')failBed(layer,error);});syncPlayedAudio();}catch(error){failBed(layer,error);}
   }
   // Music uses the host's file API so the same sound can feed the speakers
   // and the saved mix. Cross-origin media would otherwise be silent in Web Audio.
@@ -1151,6 +1174,9 @@ export async function setup(ctx) {
   // A message can inherit continuous music without having a new music cue.
   // Save that bed as an opening marker so Replay can restore it on its own.
   function retainCarriedMusic(segments,cached,snapshot){
+    // While a new track still loads, the one fading out is no longer this chat's music: carrying
+    // it would drop the new track and start a second, out-of-step copy of the old one.
+    if(continuousMusic() && beds.music && !beds.music.audio)return cached;
     const firstSpeech=segments.findIndex(segment=>!segment.kind);
     if(firstSpeech<0 || segments.slice(0,firstSpeech).some(segment=>segment.kind==='music'))return cached;
     const playing=(beds.music?.audio?beds.music:[...fadingBeds].findLast(layer=>layer.kind==='music' && layer.audio));
@@ -1169,7 +1195,7 @@ export async function setup(ctx) {
   function pauseBeds(paused){bedsPaused=paused;for(const layer of [...Object.values(beds),...fadingBeds])if(layer?.audio){if(paused)layer.audio.pause();else playBed(layer);}syncPlayedAudio();}
   // Lumiverse's own safe top (--app-interactive-safe-top) is read in pixels through a hidden probe,
   // once and again on resize, so the frequent mixer repositioning never forces a style lookup.
-  let mixerSafeTop=null,mixerSafeTopProbe=null;
+  let mixerSafeTop=null,mixerSafeTopProbe=null,mixerDrawnX=0,mixerDrawnY=0;
   function measureMixerSafeTop(doc,view){
     if(!mixerSafeTopProbe?.isConnected && doc?.body){mixerSafeTopProbe=doc.createElement('div');mixerSafeTopProbe.setAttribute('aria-hidden','true');mixerSafeTopProbe.style.cssText='position:fixed;top:0;left:0;width:0;height:0;visibility:hidden;pointer-events:none;padding-top:var(--app-interactive-safe-top,env(safe-area-inset-top,0px))';doc.body.append(mixerSafeTopProbe);}
     return mixerSafeTop=mixerSafeTopProbe?parseFloat(view.getComputedStyle(mixerSafeTopProbe).paddingTop)||0:0;
@@ -1184,21 +1210,23 @@ export async function setup(ctx) {
     setStyle(mixer,'borderWidth',collapsed?'0px':'1px');
     setHtml(collapse,collapsed?ICON_SOUND:ICON_CLOSE);
     collapse.setAttribute('aria-label',collapsed?'Open Choir voice mixer':'Collapse Choir voice mixer');
-    collapse.setAttribute('aria-expanded',String(!collapsed));collapse.title=collapsed?'Choir voice mixer · click to open, drag to move':'Collapse voice mixer';
+    collapse.setAttribute('aria-expanded',String(!collapsed));collapse.title=collapsed?mixerCollapsedTitle():'Collapse voice mixer';
     const doc=root?.ownerDocument || (typeof document!=='undefined'?document:null);
     const view=doc?.defaultView || (typeof window!=='undefined'?window:null);
     if(!doc || !view)return;
-    mixerState.x=Math.max(0,Math.min(Number(mixerState.x)||0,Math.max(0,(view?.innerWidth || 1024)-mixer.offsetWidth-10)));
+    // The saved position is shared by every device: a phone draws the mixer inside its own
+    // screen without saving that, so the PC keeps its own spot. Only a drag moves the saved one.
+    mixerDrawnX=Math.max(0,Math.min(Number(mixerState.x)||0,Math.max(0,(view?.innerWidth || 1024)-mixer.offsetWidth-10)));
     const top=mixerSafeTop ?? measureMixerSafeTop(doc,view);
-    mixerState.y=Math.max(top,Math.min(Number(mixerState.y)||0,Math.max(top,(view?.innerHeight || 768)-mixer.offsetHeight-10)));
-    setStyle(mixer,'left',`${mixerState.x}px`);setStyle(mixer,'top',`${mixerState.y}px`);
+    mixerDrawnY=Math.max(top,Math.min(Number(mixerState.y)||0,Math.max(top,(view?.innerHeight || 768)-mixer.offsetHeight-10)));
+    setStyle(mixer,'left',`${mixerDrawnX}px`);setStyle(mixer,'top',`${mixerDrawnY}px`);
     if(mixer.hidden===isEnabled)mixer.hidden = !isEnabled;
     setStyle(mixer,'display',isEnabled ? 'flex' : 'none');
   }
   let suppressMixerClick=false;
   collapse.onclick=event=>{if(suppressMixerClick && event.detail!==0){suppressMixerClick=false;return;}suppressMixerClick=false;mixerState.collapsed=!mixerState.collapsed;positionMixer();persistMixer();};
   let drag;
-  mixerHeader.addEventListener('pointerdown',event=>{suppressMixerClick=false;if(event.button!==0 || (!mixerState.collapsed && event.target.closest('button')))return;drag={x:event.clientX,y:event.clientY,left:mixerState.x,top:mixerState.y,moved:false};(event.target.closest('button') || mixerHeader).setPointerCapture?.(event.pointerId);});
+  mixerHeader.addEventListener('pointerdown',event=>{suppressMixerClick=false;if(event.button!==0 || (!mixerState.collapsed && event.target.closest('button')))return;drag={x:event.clientX,y:event.clientY,left:mixerDrawnX,top:mixerDrawnY,moved:false};(event.target.closest('button') || mixerHeader).setPointerCapture?.(event.pointerId);});
   mixerHeader.addEventListener('pointermove',event=>{if(!drag)return;const dx=event.clientX-drag.x,dy=event.clientY-drag.y;if(!drag.moved && Math.hypot(dx,dy)<5)return;drag.moved=true;mixerState.x=drag.left+dx;mixerState.y=drag.top+dy;positionMixer();});
   const endDrag=()=>{if(drag){suppressMixerClick=drag.moved;drag=null;persistMixer();}};
   mixerHeader.addEventListener('pointerup',endDrag);mixerHeader.addEventListener('pointercancel',endDrag);
@@ -1386,6 +1414,7 @@ export async function setup(ctx) {
     if(disposed)return;
     for(const name of ['status','statusActions']) {$(name).textContent=text;$(name).classList.toggle('et-error',error);}
     for(const node of messageStatuses.get(messagePlaybackId) || []){node.textContent=text;node.title=text;}
+    showMixerNotice('playback',error?text:'');
   }
   const abortError = () => new DOMException('Stopped','AbortError');
   const scope = c => `native:${c.connection}`;
@@ -1794,7 +1823,7 @@ export async function setup(ctx) {
     for(const refresh of voiceRefreshes)void refresh();void npcEditor.refresh();
   }
   let settingsWriteQueue=null,pendingSettings=null,autosaveTimer=null,settingsEdit=0,preferenceBaseline={};const pendingRetentionPolicies=new Map(),chatBaselines=new Map();
-  function saveState(text,error=false){if(disposed)return;$('saveState').textContent=text;$('saveState').classList.toggle('et-error',error);$('save').hidden=!error || !text.startsWith('Save failed');}
+  function saveState(text,error=false){if(disposed)return;$('saveState').textContent=text;$('saveState').classList.toggle('et-error',error);$('save').hidden=!error || !text.startsWith('Save failed');showMixerNotice('save',error?text:'');}
   // Tell the backend whether this chat's replies should carry Choir's casting
   // (Plan inside the reply), and which names the roleplay model may use.
   // Only changes are sent; a chat that never used it sends nothing. Opening a
@@ -1868,7 +1897,7 @@ export async function setup(ctx) {
     if(disposed || !config)return false;
     // Settings belong to a chat; without one, say so instead of silently dropping the edit.
     if(!chatId){saveState('Open a chat to save settings',true);return false;}
-    if(chatLoading){saveState('Loading this chat… changes are not saved yet',true);return false;}
+    if(chatLoading){refusedWhileLoading=true;saveState('Loading this chat… changes are not saved yet',true);return false;}
     const candidate=capture();let castConflict=false;
     try{
       const names=new Set();
@@ -1931,6 +1960,12 @@ export async function setup(ctx) {
   const viewRoot=docRoot?.defaultView || (typeof window!=='undefined'?window:null);
   const saveOnLeave=()=>{void flushSettings().catch(()=>{});void persistMixer(false);};
   viewRoot?.addEventListener('pagehide',saveOnLeave);
+  // A page going away never reads its replies: its requests stop now, so no planner or voice
+  // keeps running (and being paid for) for nobody. A page kept for Back keeps them.
+  // Only work worth stopping: a settings write or a check is quick, and stopping the write could lose it.
+  const cancelPending=()=>{for(const [id,done] of pending)if(!['injectContext','alive','ping','resend','transferPart'].includes(done.action))try{ctx.sendToBackend({namespace:'choir',id,action:'cancel'});}catch{}};
+  const cancelOnLeave=event=>{if(!event?.persisted)cancelPending();};
+  viewRoot?.addEventListener('pagehide',cancelOnLeave);unsubs.push(()=>viewRoot?.removeEventListener('pagehide',cancelOnLeave));
   const saveOnHidden=()=>{if(docRoot?.visibilityState==='hidden')saveOnLeave();};docRoot?.addEventListener('visibilitychange',saveOnHidden);
   unsubs.push(()=>{root.removeEventListener('input',autoSaveEvent);root.removeEventListener('change',persistChange);viewRoot?.removeEventListener('pagehide',saveOnLeave);docRoot?.removeEventListener('visibilitychange',saveOnHidden);clearTimeout(autosaveTimer);});
 
@@ -1963,7 +1998,7 @@ export async function setup(ctx) {
           : `${backendRequestKind(action)} request timed out waiting for the backend. ${lastProgress?`Last reported stage: ${lastProgress.stage}. ${lastProgress.provider || ''} ${lastProgress.model || ''}.`:'The backend did not acknowledge this request; restart Choir and reload the page.'}`));
       },timeoutMs);
       const done=(error,result)=>{clearTimeout(timer);signal?.removeEventListener('abort',cancel);pending.delete(id);unwatch(id);error?reject(error):resolve(result);};
-      done.progress=progress=>{lastProgress=progress;onProgress?.(progress);};
+      done.progress=progress=>{lastProgress=progress;onProgress?.(progress);};done.action=action;
       pending.set(id,done); signal?.addEventListener('abort',cancel,{once:true});
       if(timeoutMs>=LIVENESS_SHORTEST_MS && !livenessUnsupported && !['alive','ping','resend','transferPart'].includes(action))watchLiveness(id,action);
       try {ctx.sendToBackend({namespace:'choir',id,action,input});} catch(error){done(error);}
@@ -2357,6 +2392,7 @@ export async function setup(ctx) {
   const openVoicePickers=new Set();
   unsubs.push(()=>{for(const close of [...openVoicePickers])close();});
   let castEditorId=0;
+  const accentPlaceholder=accent=>accent?`Default: ${accent}`:'e.g. Irish, light Dublin accent';
   function makeRow(actor,container,reserved=false,open=false) {
     const required=reserved || container===$('fixed') && actor===config.fixed[1];
     const row=document.createElement('div');row.className='et-card et-cast-row';
@@ -2572,7 +2608,7 @@ export async function setup(ctx) {
     pronunciation.addEventListener('input',promoteNameMapping);pronunciation.addEventListener('change',promoteNameMapping);
     sayAs.addEventListener('input',updatePronunciationHint);sayAsName.addEventListener('change',updatePronunciationHint);
     for(const node of [name,aliases])node.addEventListener('input',()=>{refreshPronunciationTargets();updatePronunciationHint();});updatePronunciationHint();
-    const accent=document.createElement('input');accent.value=actor.accent || '';accent.maxLength=300;accent.placeholder=config.defaultAccent?`Default: ${config.defaultAccent}`:'e.g. Irish, light Dublin accent';
+    const accent=document.createElement('input');accent.value=actor.accent || '';accent.maxLength=300;accent.dataset.choirAccent='';accent.placeholder=accentPlaceholder(config.defaultAccent);
     const deliveryMode=document.createElement('select');deliveryMode.dataset.choirDeliveryMode='';option(deliveryMode,'auto','Automatic acting');option(deliveryMode,'base','Base style only');option(deliveryMode,'off','No tone directions');deliveryMode.value=characterDeliveryMode(actor,normalizeName(actor.speaker)==='narrator');
     deliveryMode.title='Base style only ignores planner emotions. Accents and pronunciation remain active in every mode. Narrator defaults to steady narration.';
     const excluded=document.createElement('input');excluded.type='checkbox';excluded.checked=Boolean(actor.excluded);
@@ -2890,8 +2926,11 @@ export async function setup(ctx) {
   }
   async function save() {
     if(!chatId)throw new Error('Open a chat first.');
-    const updated=capture();validateSettings(updated);config=updated;
-    await flushSettings();await persistConfig(chatId,config,true);saveState('Settings saved');
+    const targetChat=chatId,updated=capture();validateSettings(updated);config=updated;
+    await flushSettings();
+    // Another chat opened meanwhile: this chat's cast must not be written under it.
+    if(chatId!==targetChat || chatLoading || disposed)return;
+    await persistConfig(targetChat,config,true);saveState('Settings saved');
     if(planSource)await restoreSavedPlan(planSource.messageId);
     status('Cast and audio retention saved. Saved attribution reused; changed voices generate only affected audio.');
   }
@@ -2967,10 +3006,12 @@ export async function setup(ctx) {
     closeDefaultEditor?.();
     cancelAutoReplies();stop(false);clearPlan();clearTtsRequestLog();transcriptCache.clear();
     try{await flushSettings();}catch(error){status(`Previous chat settings could not be saved: ${error.message}. Return to that chat to retry.`,true);}
-    if(pendingSettings)unsavedSettings.set(pendingSettings.chatId,pendingSettings);
+    // Only the preferences this edit really changed go with it: the others may have been changed
+    // elsewhere since, and an old copy must not overwrite them (a default accent, the retention).
+    if(pendingSettings)unsavedSettings.set(pendingSettings.chatId,{...pendingSettings,preferenceChanges:Object.fromEntries(Object.entries(preferenceSnapshot(pendingSettings.value)).filter(([name,value])=>JSON.stringify(value)!==JSON.stringify(preferenceBaseline[name])))});
     if(disposed || version!==loadVersion)return;
     for(const close of [...openVoicePickers])close();
-    chatId=id;chatLoading=true;scheduledSettings=null;
+    chatId=id;chatLoading=true;refusedWhileLoading=false;scheduledSettings=null;
     activeCharacterCard=null;activePersonaName='';activeCardKey='';
     pendingSettings=null;
     castRows=[];npcRows=[];$('fixed').replaceChildren();$('npcs').replaceChildren();
@@ -3003,9 +3044,11 @@ export async function setup(ctx) {
       const persona=config.fixed.some(actor=>['persona','user','you',normalizeName(profile?.name)].filter(Boolean).includes(normalizeName(actor.speaker)));
       config.fixed=[baseline[0],...(persona?[]:[baseline[1]]),...config.fixed];
     }
-    if(unsaved)config=normalizeSavedSettings(structuredClone(unsaved.value));
+    if(unsaved){const current=preferenceSnapshot(config);config=normalizeSavedSettings(structuredClone(unsaved.value));Object.assign(config,current,structuredClone(unsaved.preferenceChanges || {}));}
     setFields();
     try{await loadProviders();}finally{if(version===loadVersion)chatLoading=false;}
+    // An edit made while the chat loaded still shows in its field; it is saved now instead of lost.
+    if(version===loadVersion && refusedWhileLoading){refusedWhileLoading=false;queueMicrotask(()=>{if(!disposed && version===loadVersion && !chatLoading)scheduleSettingsSave();});}
     if(version!==loadVersion || disposed)return;
     await refreshLeadNames(Boolean(saved));
     if(version!==loadVersion || disposed)return;
@@ -3014,7 +3057,7 @@ export async function setup(ctx) {
     if(version!==loadVersion || disposed)return;
     if(previous)await restoreSavedPlan(previous);
     if(version!==loadVersion || disposed)return;
-    if(unsaved){unsavedSettings.delete(id);pendingSettings={...unsaved,edit:++settingsEdit};saveState('Save failed · Retry save',true);}
+    if(unsaved){unsavedSettings.delete(id);pendingSettings={...unsaved,value:structuredClone(config),edit:++settingsEdit};saveState('Save failed · Retry save',true);}
     else saveState(saved?'Saved settings restored':capturedDefaults?'Default setup loaded':preferences?'Connection preferences restored':'Changes save automatically');
     $('defaultStatus').textContent='';
     refreshDefaultControls();
@@ -3115,7 +3158,9 @@ export async function setup(ctx) {
     select.setAttribute('aria-label',`Speaker of block ${index+1}`);
     const cast=casting(config),names=new Map();
     // A unison block's speaker is a merged label ("Alice & Bob"), not someone who can read a block alone.
-    for(const name of [current,...[...cast.fixed,...cast.npcs].filter(actor=>!actor.excluded).map(actor=>actor.speaker),...plan.segments.filter(segment=>!segment.kind && !segment.unison).map(segment=>segment.speaker)])
+    // Someone with no voice of their own and no block in this plan (often the persona) could only be refused.
+    const reads=actor=>actor.voice || plan.segments.some(segment=>!segment.kind && !segment.unison && normalizeName(segment.speaker)===normalizeName(actor.speaker));
+    for(const name of [current,...[...cast.fixed,...cast.npcs].filter(actor=>!actor.excluded && reads(actor)).map(actor=>actor.speaker),...plan.segments.filter(segment=>!segment.kind && !segment.unison).map(segment=>segment.speaker)])
       if(name && !names.has(normalizeName(name)))names.set(normalizeName(name),name);
     for(const name of names.values())option(select,name,name);
     select.value=current;
@@ -3126,6 +3171,8 @@ export async function setup(ctx) {
     };
     return select;
   }
+  // Arrow keys on a closed select change it at once (Windows): the next press must still reach it.
+  const focusSpeaker=index=>$('preview').querySelector(`select[aria-label="Speaker of block ${index+1}"]`)?.focus();
   async function changeSpeaker(index,speaker){
     if(!planSource || !plan)throw new Error('Plan a message first.');
     const cast=casting(config),segments=plan.segments.map(segment=>withoutBase(segment,cast));
@@ -3135,17 +3182,20 @@ export async function setup(ctx) {
     const edited=validatePlan({segments},planSource.transcript,cast);
     // Playback follows `plan`; a save that fails puts the previous plan back, so it never plays what was not saved.
     const before={plan,attribution:planAttribution},source=planSource,targetChat=chatId,version=loadVersion;
-    const editedPlan={...edited,warning:plan.warning || ''};
+    const editedPlan={...edited,warning:plan.warning || '',...(plan.guessed?{guessed:plan.guessed}:{})};
     const owned=()=>!disposed && planSource===source && plan===editedPlan && chatId===targetChat && loadVersion===version;
     plan=editedPlan;
     speakerChangePending=true;
     for(const select of $('preview').querySelectorAll('.et-plan-speaker'))select.disabled=true;
     try{rememberPlanCast(edited);const selectedCast=structuredClone(casting(config));await persistConfig(targetChat,config);await persistPlan(source,editedPlan,selectedCast);}
-    catch(error){if(owned()){plan=before.plan;planAttribution=before.attribution;renderCast();renderPreview();}throw error;}
+    catch(error){if(owned()){plan=before.plan;planAttribution=before.attribution;renderCast();renderPreview();focusSpeaker(index);}throw error;}
     finally{speakerChangePending=false;for(const select of $('preview').querySelectorAll('.et-plan-speaker'))select.disabled=false;}
     if(!owned())return;
-    renderCast();renderPreview();status(`Block ${index+1} is now read by ${speaker}; saved with this plan.`);
+    renderCast();renderPreview();focusSpeaker(index);status(`Block ${index+1} is now read by ${speaker}; saved with this plan.`);
   }
+  // During playback every new clip would read the whole recording back; once a second is enough.
+  let cacheStatusTimer=null;
+  function scheduleCacheStatus(){if(cacheStatusTimer)return;cacheStatusTimer=setTimeout(()=>{cacheStatusTimer=null;if(!disposed)void refreshCacheStatus().catch(()=>{});},1000);}
   async function refreshCacheStatus(){
     if(!planSource)return;
     const source=planSource,segments=plan.segments,snapshot=capture();
@@ -3259,7 +3309,7 @@ export async function setup(ctx) {
     if(structured.length){const expanded=expandCardRoles(config,rolesForCard(card),card);config=expanded.value;if(expanded.renamed){clearPlan();renderCast();await persistConfig(chatId,config);}}
     if(!pendingCardAnalysis())return;
     status('Identifying this card’s characters with the Planner LLM…');
-    const result=await rpc('cardCast',{card:Object.fromEntries(['name','description','personality','scenario','first_mes'].map(field=>[field,String(card[field] || '')])),connectionId:config.planner},signal,60000,progress=>status(progress.stage));
+    const result=await rpc('cardCast',{card:Object.fromEntries(['name','description','personality','scenario','first_mes'].map(field=>[field,String(card[field] || '')])),connectionId:config.planner},signal,undefined,progress=>status(progress.stage));
     if(signal.aborted || disposed || version!==loadVersion)throw abortError();
     const roles=validateCardRoles(result.roles);
     config.cardCastAnalysis={key:activeCardKey,roles:roles.length?roles:structured};config.cardCastSourceTitle=card.name;config.cardCastSourceId=id;
@@ -3354,11 +3404,13 @@ export async function setup(ctx) {
   // The non-story check runs once per cleaned transcript. Its saved line numbers give every later
   // read of the reply the same text; without a signal only the saved result is used.
   const skipChecks=new Map();
+  // Cast names and aliases: "Mira: \"Hi.\"" is script-style dialogue, not a meta label.
+  const castNames=()=>{try{const cast=casting(config);return [...cast.fixed,...cast.npcs].flatMap(actor=>[actor.speaker,...(actor.aliases || [])]).filter(Boolean);}catch{return [];}};
   async function storyTranscript(transcript,signal,written=null){
     if(!transcript || config?.skipMeta===false || resolvePlannerMode(config)==='heuristic')return transcript;
     const key=`skip:${await sha256Hex(transcript)}`;
     // A reply written with Choir's block lists its own non-story lines: no check needed.
-    let skip=written?injectedSkipLines(transcriptLines(transcript),written):skipChecks.has(key)?skipChecks.get(key):await ctx.settings.get(key).catch(()=>null);
+    let skip=written?injectedSkipLines(transcriptLines(transcript),written,castNames()):skipChecks.has(key)?skipChecks.get(key):await ctx.settings.get(key).catch(()=>null);
     if(!Array.isArray(skip) && signal){
       status('Checking for non-story blocks…');
       try{
@@ -3396,7 +3448,7 @@ export async function setup(ctx) {
     // A recording made from the reply's own note keeps matching after Plan inside the reply is
     // turned off or the planner changes; one made without it matches the current reading.
     const readings=[await storyTranscript(filtered,undefined,writtenPlan(content))];
-    if(block)readings.push(withoutLines(filtered,injectedSkipLines(transcriptLines(filtered),block)));
+    if(block)readings.push(withoutLines(filtered,injectedSkipLines(transcriptLines(filtered),block,castNames())));
     const saved=recording.transcript ?? recording.segments?.map(segment=>segment.text).join(' ');
     const canonical=text=>String(text || '').replace(/\s+/g,' ').trim();
     const name=readings.some(text=>/\{\{\s*user\s*\}\}/i.test(text))?await personaName():null;
@@ -3445,8 +3497,9 @@ export async function setup(ctx) {
         transcript=replacePersonaMacro(transcript,name);context=replacePersonaMacro(context,name);
         snapshot=personaFallbackCast(snapshot,name);
       }
-      // Sound choices need only the reply's words: they run while the speakers are cast.
-      const sounds=startSoundCues(transcript,ctrl,token,written);
+      // Sound choices need only the reply's words: they run while the speakers are cast. The local
+      // heuristic is instant, so there they wait for its plan: a reply it cannot cast makes no LLM request.
+      let sounds=plannerMode==='heuristic'?null:startSoundCues(transcript,ctrl,token,written);
       // With every quote covered by the block, no planner (LLM or Jev) is asked.
       const writtenRows=written?injectedCastRows(transcript,written):null;
       let fastPlan = null;
@@ -3460,6 +3513,7 @@ export async function setup(ctx) {
           failure.message=`Heuristic planning failed: ${error.message} No LLM request was made.`;
         }
         if(!fastPlan)throw new Error(failure.message || 'Heuristic could not identify the speaker. Add clear speaker tags or choose Jev or LLM. No LLM request was made.');
+        sounds=startSoundCues(transcript,ctrl,token,written);
       }
       // The Jev classifier, unless the reply's own casting already covers every quote.
       let jevFailure='',guessed=0;
@@ -3716,7 +3770,11 @@ export async function setup(ctx) {
     try {
     if(AudioContextClass){
       try{
-        audioContext ||= new AudioContextClass();await audioContext.resume();
+        audioContext ||= new AudioContextClass();
+        // A context that cannot start (no tap yet, a phone call) must not hold the clip: after a
+        // moment it plays through the element alone, at browser volume.
+        await Promise.race([audioContext.resume(),new Promise(resolve=>setTimeout(resolve,1500))]);
+        if(audioContext.state && audioContext.state!=='running')throw new Error('audio output is not ready');
         if(signal.aborted)throw abortError();
         if(normalize && !item?.unison){
           const measured=await playbackLoudness(blob,signal);
@@ -3989,6 +4047,7 @@ export async function setup(ctx) {
   function showFoleyStatus(message='',error=true){
     if(disposed)return;
     $('sfxStatus').hidden=!message;$('sfxStatus').textContent=message;$('sfxStatus').classList.toggle('et-error',Boolean(message) && error);
+    showMixerNotice('sound',message,false);
   }
   async function synthesizeSpeechBlob(segment,snapshot,signal){
     if(signal.aborted)throw abortError();
@@ -4015,7 +4074,7 @@ export async function setup(ctx) {
   const LOOKAHEAD_SECONDS=45;
   // How long speech waits for a sound effect that is still downloading.
   const SFX_WAIT_MS=1000;
-  function createStreamingPlayer(snapshot,source,cached,ctrl,token,{pruneStale=false,retain=[],mix=null,fullMessage=false}={}) {
+  function createStreamingPlayer(snapshot,source,cached,ctrl,token,{pruneStale=false,retain=[],mix=null,fullMessage=false,signature=cached?.signature}={}) {
     const recordingMetadata={createdAt:cached?.createdAt ?? Date.now(),...(cached?.expiresAt===null || Number.isFinite(cached?.expiresAt)?{expiresAt:cached.expiresAt}:{}),recordingState:cached?.recordingState,fullMessage};
     const segments=[];
     const warnings=new Set();
@@ -4090,33 +4149,54 @@ export async function setup(ctx) {
       for(const key of previousPassageKeys())keep.add(key);
       for(const key of Object.keys(passages))if(!keep.has(key))delete passages[key];
     };
+    // Each save writes the whole recording, music included. One runs at a time; saves asked for
+    // meanwhile become a single later save of the latest state, instead of one full rewrite per
+    // clip. The signature goes with every save, so a stopped playback can resume (grouped speech
+    // checks it).
+    let saving=null,saveAgain=false;
     const persist=()=>{
-      const value={...recordingMetadata,content:source.content,transcript:source.transcript,segments:[...segments],blobs:[...blobs],speechTexts:segments.map(segment=>recordingSpeechText(segment,snapshot)),passages:{...passages},passageKeys:isDoneAdding?savedPassageKeys():(cached?.passageKeys || []),playedAudio:savedPlayedAudio,sfxPlacement:SFX_PLACEMENT_VERSION,retention:snapshot.retention};
-      // Submit in order, but do not make synthesis or audible playback wait for
-      // disk commits. IndexedDB orders these read/write transactions itself.
-      const saving=recordingStore('put',recordingKey(source.chatId,source.messageId),value).catch(error=>{saveError=error.message;});
+      if(saving){saveAgain=true;return saveQueue;}
+      const write=()=>{
+        const value={...recordingMetadata,content:source.content,transcript:source.transcript,...(signature?{signature}:{}),segments:[...segments],blobs:[...blobs],speechTexts:segments.map(segment=>recordingSpeechText(segment,snapshot)),passages:{...passages},passageKeys:isDoneAdding?savedPassageKeys():(cached?.passageKeys || []),playedAudio:savedPlayedAudio,sfxPlacement:SFX_PLACEMENT_VERSION,retention:snapshot.retention};
+        return recordingStore('put',recordingKey(source.chatId,source.messageId),value).catch(error=>{saveError=error.message;});
+      };
+      // Synthesis and audible playback never wait for disk commits.
+      saving=(async()=>{do{saveAgain=false;await write();}while(saveAgain);})().finally(()=>{saving=null;});
+      const storeKey=recordingKey(source.chatId,source.messageId),written=saving.then(()=>{},()=>{});
+      recordingWrites.set(storeKey,written);void written.then(()=>{if(recordingWrites.get(storeKey)===written)recordingWrites.delete(storeKey);});
       saveQueue=Promise.all([saveQueue,saving]).then(()=>{});
       return saveQueue;
     };
     // Beds load beside the speech queue, so a slow download never delays the words. Music tracks
-    // load one at a time in the order they are heard: three at once made the opening track arrive
-    // last (11 s in testing) and slowed speech. Freesound ambience stays parallel, since Freesound
-    // limits each download's speed on its own.
-    const bedLoads=new Map();let musicChain=Promise.resolve();
+    // load one at a time: three at once made the opening track arrive last (11 s in testing) and
+    // slowed speech. The track in effect where playback is, then the ones ahead, go first, so a
+    // resume or a skip never waits for tracks it has passed. Freesound ambience stays parallel,
+    // since Freesound limits each download's speed on its own.
+    const bedLoads=new Map(),badBeds=new Set(),musicWaiting=new Map();let musicBusy=false;
+    const nextMusic=()=>{
+      if(musicBusy || !musicWaiting.size)return;
+      const current=segments.length?Math.max(0,bedIndex(segments,Math.min(playIdx,segments.length-1),'music')):0;
+      const index=[...musicWaiting.keys()].sort((a,b)=>(a<current)-(b<current) || a-b)[0],start=musicWaiting.get(index);
+      musicWaiting.delete(index);musicBusy=true;
+      start().finally(()=>{musicBusy=false;nextMusic();});
+    };
     const loadBed=index=>{
       if(!bedLoads.has(index)){
-        const queued=segments[index].kind==='music'?musicChain:Promise.resolve();
-        const load=queued.then(async()=>{
         const seg=segments[index],key=cacheKey(seg,snapshot);
+        // Read once, now: Stop replaces the shared controller, and a later read would miss it.
         const signal=seg.kind==='music' && continuousMusic()?bedPrefetch.signal:ctrl.signal;
-        const source=passages[key] ||= await fetchFoleyAudio(seg,snapshot,signal);
-        // Persist the bytes, not just the selected URL. Cached replay should
-        // not have to download a whole music track again before it can play.
-        if(seg.kind==='music')await musicAudioBlob(source,signal);
-        blobs[index]=source;
-        void persist();return blobs[index];
-        });
-        if(segments[index].kind==='music')musicChain=load.catch(()=>{});
+        const run=async()=>{
+          signal.throwIfAborted();
+          // A file the browser could not play is not fetched again during this playback.
+          if(badBeds.has(key))throw new Error('This background track could not be played.');
+          const source=passages[key] ||= await fetchFoleyAudio(seg,snapshot,signal);
+          // Persist the bytes, not just the selected URL: cached replay should not download a
+          // whole track again. They go on a copy; the chosen track is shared by other replies.
+          const loaded=seg.kind==='music'?{...source,blob:await musicAudioBlob(source,signal)}:source;
+          passages[key]=blobs[index]=loaded;
+          void persist();return loaded;
+        };
+        const load=seg.kind==='music'?new Promise((resolve,reject)=>{musicWaiting.set(index,()=>run().then(resolve,reject));nextMusic();}):run();
         bedLoads.set(index,load.catch(error=>{if(!ctrl.signal.aborted && token===revision)warnFoley(error);throw error;}));
       }
       return bedLoads.get(index);
@@ -4210,7 +4290,7 @@ export async function setup(ctx) {
             if(!seg.kind)shareSpeech(seg,snapshot,blob);
             preparePlayback(blob,seg,snapshot);
             void persist();
-            void refreshCacheStatus().catch(()=>{});
+            scheduleCacheStatus();
             resolvers.get(idx)({blob});
           } catch(error) {
             rejectFlight?.(error);
@@ -4275,7 +4355,7 @@ export async function setup(ctx) {
         activePlayback={chatId:source.chatId,messageId:source.messageId,content:source.content,passage:seg.passageIndex ?? playIdx,chunk:seg.chunkIndex ?? 0};
         const offset=resumePending && source.resume.passage===activePlayback.passage && source.resume.chunk===activePlayback.chunk?source.resume.seconds:0;resumePending=false;
         const paused=pauseNext;pauseNext=false;
-        for(const kind in beds){const marker=bedIndex(segments,playIdx,kind);followBed(segments[marker]?.[kind],()=>loadBed(marker),kind,()=>{delete passages[cacheKey(segments[marker],snapshot)];blobs[marker]=undefined;void persist();});}
+        for(const kind in beds){const marker=bedIndex(segments,playIdx,kind);followBed(segments[marker]?.[kind],()=>loadBed(marker),kind,()=>{const key=cacheKey(segments[marker],snapshot);if(passages[key]?.url)musicDownloads.delete(passages[key].url);badBeds.add(key);const bad=Promise.reject(new Error('This background track could not be played.'));bad.catch(()=>{});bedLoads.set(marker,bad);delete passages[key];blobs[marker]=undefined;void persist();});}
         try{await playBlob(blob,ctrl.signal,seg.speaker,offset,snapshot.normalizeLoudness,paused,{messageId:source.messageId,items:segments,index:playIdx,gapMs:gapBefore(segments,playIdx)});}
         catch(error){
           // Undecodable speech is dropped from both caches, so the next Play requests it afresh.
@@ -4383,7 +4463,8 @@ export async function setup(ctx) {
     setBusy(true);
     try {
       const mix=fullPlayback && !source.resume?beginPlayedAudio():null;
-      const player=createStreamingPlayer(snapshot,source,cached,ctrl,token,{pruneStale:fullPlayback,retain,mix,fullMessage:fullPlayback});
+      // A clip played alone keeps the whole message's signature in the saved recording.
+      const player=createStreamingPlayer(snapshot,source,cached,ctrl,token,{pruneStale:fullPlayback,retain,mix,fullMessage:fullPlayback,signature:fullPlayback?signature:cached?.signature});
       player.push(segments);
       player.finish();
       const {blobs,warnings,passages,passageKeys,playedAudio,recordingMetadata}=await player.playbackPromise;
@@ -4456,7 +4537,16 @@ export async function setup(ctx) {
         status(`Replaying ${audioProgress(recording.segments,index)}: ${recording.segments[index].speaker}`);
         const segment=recording.segments[index];
         let nextIndex=index+1;
-        advancePlayback=(direction=1)=>{if(!skipAudio || ctrl.signal.aborted || token!==revision)return;mix?.markDiscontinuous();const passage=segment.passageIndex ?? index;if(direction<0){let start=index;while(start>0 && (recording.segments[start-1].passageIndex ?? start-1)===passage)start--;nextIndex=Math.max(0,start-1);const previous=recording.segments[nextIndex].passageIndex ?? nextIndex;while(nextIndex>0 && (recording.segments[nextIndex-1].passageIndex ?? nextIndex-1)===previous)nextIndex--;}else while(nextIndex<recording.segments.length && (recording.segments[nextIndex].passageIndex ?? nextIndex)===passage)nextIndex++;pauseNext=heldPaused();skipAudio();};
+        advancePlayback=(direction=1)=>{if(!skipAudio || ctrl.signal.aborted || token!==revision)return;mix?.markDiscontinuous();const passage=segment.passageIndex ?? index;if(direction<0){
+          // Like live playback, Previous steps over passages that will not play (No voice, sounds
+          // switched off, beds); otherwise it would only restart the current one.
+          const passageOf=at=>recording.segments[at].passageIndex ?? at;
+          const startOf=at=>{const own=passageOf(at);while(at>0 && passageOf(at-1)===own)at--;return at;};
+          const plays=at=>{for(let item=at;item<recording.segments.length && passageOf(item)===passageOf(at);item++){const part=recording.segments[item];if(recording.blobs[item] && !speakerExcluded(part.speaker) && !(part.kind==='sfx' && config.enableSfx===false) && !isBed(part))return true;}return false;};
+          const start=startOf(index);nextIndex=start>0?startOf(start-1):0;
+          while(nextIndex>0 && !plays(nextIndex))nextIndex=startOf(nextIndex-1);
+          if(!plays(nextIndex))nextIndex=start;
+        }else while(nextIndex<recording.segments.length && (recording.segments[nextIndex].passageIndex ?? nextIndex)===passage)nextIndex++;pauseNext=heldPaused();skipAudio();};
         activePlayback={chatId:targetChat,messageId,content:recording.content,passage:segment.passageIndex ?? index,chunk:segment.chunkIndex ?? 0};
         for(const kind in beds){const marker=bedIndex(recording.segments,index,kind),bedBlob=bedEnabled(kind) && recording.blobs[marker];const entry=recording.segments[marker]?.[kind];followBed(entry?.stop?entry:bedBlob && entry,async()=>bedBlob,kind);}
         const paused=pauseNext;pauseNext=false;
@@ -5037,6 +5127,9 @@ export async function setup(ctx) {
       if(event==='MESSAGE_DELETED' && id && chatId && typeof ctx.settings.remove==='function'){
         const targetChat=chatId;void planKey(targetChat,id).then(key=>ctx.settings.remove(key)).catch(()=>{});
       }
+      // Its audio too: a recording can hold a whole played mix, and nothing can reach it once the
+      // message is gone, so it would fill a phone's storage until retention expired it, or never.
+      if(event==='MESSAGE_DELETED' && id && chatId)void recordingStore('delete',recordingKey(chatId,id)).then(()=>refreshMessageDownloads()).catch(()=>{});
       renderMessages();
     }));
   }
@@ -5049,6 +5142,7 @@ export async function setup(ctx) {
   $('enableMusic').addEventListener('change',syncMusicPlayback);
   $('loopMusic').addEventListener('change',()=>{if(!$('loopMusic').checked && !controller && !currentAudio)stopBeds('music');updateTransport();});
   $('freesoundApiKey').addEventListener('input',()=>showFoleyStatus());
+  $('defaultAccent').addEventListener('input',()=>{const value=$('defaultAccent').value.trim().slice(0,300);for(const input of root.querySelectorAll('[data-choir-accent]'))input.placeholder=accentPlaceholder(value);});
   // Examples and Tips buttons show the longer help beneath them.
   const toggleMore=event=>{const button=event.target.closest?.('.et-more-toggle');if(!button || !root.contains(button))return;const text=button.nextElementSibling,open=text.hidden;text.hidden=!open;button.setAttribute('aria-expanded',String(open));};
   root.addEventListener('click',toggleMore);unsubs.push(()=>root.removeEventListener('click',toggleMore));
@@ -5077,7 +5171,8 @@ export async function setup(ctx) {
     // A bed loops, so a file of up to a minute serves as well as a longer one and downloads in a
     // fraction of the time; the bed's full range is searched only when nothing that short exists.
     const ranges=seg.kind==='ambience' && filter===AMBIENCE_FILTER?[AMBIENCE_SHORT_FILTER,filter]:[filter];
-    for(const [words,range] of ranges.flatMap(range=>soundQueryFallbacks(query).map(words=>[words,range]))){
+    // The exact words come first in every range; only then is a word dropped.
+    for(const [words,range] of soundQueryFallbacks(query).flatMap(words=>ranges.map(range=>[words,range]))){
       if(previewUrl)break;
       const result=await rpc('freesound',{query:words,filter:range,apiKey,kind:seg.kind,moment:seg.moment,
         decisionConnection:snapshot.decisionConnection,jevApiKey:snapshot.jevApiKey,jevEndpoint:snapshot.jevEndpoint},signal,10000);
@@ -5129,10 +5224,10 @@ export async function setup(ctx) {
         catch(error){if(signal.aborted)throw error;break;}
         if(response.ok){
           const bytes=new Uint8Array(await response.arrayBuffer());signal.throwIfAborted();
-          if(!musicMp3Header(bytes))throw new Error('The music download is not a valid MP3 file.');
-          return new Blob([bytes],{type:'audio/mpeg'});
-        }
-        if(response.status!==404 || attempt)break;
+          if(musicMp3Header(bytes))return new Blob([bytes],{type:'audio/mpeg'});
+        }else if(response.status!==404)break;
+        if(attempt)break;
+        // An expired copy (404) or a file that is not an MP3 is fetched again, once.
         reply=await rpc('musicAudio',{url,refresh:true},signal,MUSIC_DOWNLOAD_MS);
       }
       if(reply?.downloadUrl)reply=await rpc('musicAudio',{url,inline:true},signal,MUSIC_DOWNLOAD_MS);
@@ -5146,7 +5241,9 @@ export async function setup(ctx) {
     // Recordings saved by older versions may still name a blob: address.
     const blob=track.url?.startsWith('blob:')?await fetch(track.url,{signal}).then(response=>response.blob()):await waitWithSignal(downloadMusic(track.url),signal);
     signal?.throwIfAborted();if(!blob.size)throw new Error('The music track was empty.');
-    return track.blob=blob;
+    // The bytes stay with the shared download, not on the chosen track: up to 64 choices are
+    // cached, and each holding a whole track would keep up to 64 tracks in memory.
+    return blob;
   }
   // Select once; the host proxies music audio so Web Audio can include it in
   // the same mix heard through the speakers. Existing URL caches also work.
@@ -5342,8 +5439,8 @@ export async function setup(ctx) {
       if(targetChat && targetChat!==chatId)throw new Error('The paragraph belongs to a different chat.');
       invalidateVolatileAudio({kind:'prune'});
       const signature=JSON.stringify(capture());
-      const handoff=[...paragraphPrefetchControllers].filter(pending=>pending.choirFinished && pending.choirSignature===signature && typeof pending.choirNextText==='string' && pending.choirNextText.trim()===String(text || '').trim());
-      for(const pending of handoff)paragraphPrefetchControllers.delete(pending);
+      const handoff=[...paragraphPrefetchControllers].filter(pending=>(pending.choirFinished || pending.choirAhead) && pending.choirSignature===signature && typeof pending.choirNextText==='string' && pending.choirNextText.trim()===String(text || '').trim());
+      for(const pending of handoff){pending.choirHandedOff=true;paragraphPrefetchControllers.delete(pending);}
       stop(false,true);const token=revision;
       for(const pending of handoff)paragraphPrefetchControllers.add(pending);
       const cap = capture();
@@ -5355,6 +5452,10 @@ export async function setup(ctx) {
       const ctrl = new AbortController();ctrl.choirNextText = nextText;ctrl.choirSignature = signature;
       controller = ctrl;
       paragraphPrefetchControllers.add(ctrl);
+      // The next paragraph's preparation has its own handle: skipping to exactly that paragraph
+      // stops this one but hands the preparation over, so its speech and sounds are not paid twice.
+      const ahead=new AbortController();ahead.choirAhead=true;ahead.choirNextText=nextText;ahead.choirSignature=signature;
+      paragraphPrefetchControllers.add(ahead);ctrl.signal.addEventListener('abort',()=>{if(!ahead.choirHandedOff)ahead.abort();},{once:true});
       let finishParagraphWork=()=>Promise.resolve();
       updateTransport();
       const onAbort = () => ctrl.abort();
@@ -5383,7 +5484,9 @@ export async function setup(ctx) {
             let played=0;const warnings=new Set(cueWarning?[cueWarning]:[]);showFoleyStatus(cueWarning?`SFX skipped: ${cueWarning}. Speech continues.`:missingFoleyKey(snapshot),Boolean(cueWarning));
         const warnFoley=error=>{warnings.add(error.message);showFoleyStatus(`SFX skipped: ${[...warnings].join('; ')}. Speech continues.`);};
         // followBed later picks these loads up from paragraphAudioCache.
-        const prefetchBeds=list=>{for(const batch of list)if(isBed(batch) && !batch[batch.kind].stop && !playbackExcluded(batch))getCachedOrSynthesize(batch,snapshot,bedPrefetch.signal).catch(()=>{});};
+        // A music marker's choice is only a title and address: its track downloads now too, so
+        // the next paragraph's music is ready when it starts.
+        const prefetchBeds=list=>{for(const batch of list)if(isBed(batch) && !batch[batch.kind].stop && !playbackExcluded(batch))getCachedOrSynthesize(batch,snapshot,bedPrefetch.signal).then(track=>batch.kind==='music'?musicAudioBlob(track,bedPrefetch.signal):track).catch(()=>{});};
         prefetchBeds(batches);
 
         const speechJobs=new Map(),speechQueues=[{pending:[],active:0,limit:Math.max(1,Number(snapshot.concurrency)||1)},{pending:[],active:0,limit:1}];
@@ -5395,10 +5498,10 @@ export async function setup(ctx) {
             const job=queue.pending.shift();
             if(playbackExcluded(job.batch)){speechJobs.delete(job.key);job.resolve(null);continue;}
             queue.active++;
-            getCachedOrSynthesize(job.batch,snapshot,ctrl.signal).then(job.resolve,job.reject).finally(()=>{queue.active--;pumpSpeech();});
+            getCachedOrSynthesize(job.batch,snapshot,job.upcoming?ahead.signal:ctrl.signal).then(job.resolve,job.reject).finally(()=>{queue.active--;pumpSpeech();});
           }
         };
-        const queueSpeech=(batch,prepare=true)=>{
+        const queueSpeech=(batch,prepare=true,upcoming=false)=>{
           const key=segmentCacheKey(batch,snapshot);
           const saved=readVolatileAudio(paragraphAudioCache,key);
           if(cachedSpeechKeys.has(key) && saved && !saved.signal){
@@ -5407,7 +5510,7 @@ export async function setup(ctx) {
           }
           if(!speechJobs.has(key)){
             let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});promise.catch(()=>{});
-            speechJobs.set(key,promise);speechQueues[batch.kind==='sfx'?1:0].pending.push({key,batch,resolve,reject});pumpSpeech();
+            speechJobs.set(key,promise);speechQueues[batch.kind==='sfx'?1:0].pending.push({key,batch,resolve,reject,upcoming});pumpSpeech();
             return promise;
           }
           return speechJobs.get(key);
@@ -5421,7 +5524,7 @@ export async function setup(ctx) {
           const prepareEnd=speechLookaheadEnd(candidates,index,Number(snapshot.prefetch)||0,{excluded:playbackExcluded});
           for(let next=index;next<=end && next<candidates.length;next++){
             const batch=candidates[next];if(isBed(batch) || playbackExcluded(batch))continue;
-            queueSpeech(batch,next<=prepareEnd);
+            queueSpeech(batch,next<=prepareEnd,next>=batches.length);
           }
         };
         ctrl.signal.addEventListener('abort',pumpSpeech,{once:true});
@@ -5435,7 +5538,7 @@ export async function setup(ctx) {
           // Prepare the next paragraph as its own call will plan it: same speaker hint, message and
           // position (by default the following paragraph of this message), or the speech is paid twice.
           const next={speaker:typeof nextSpeaker==='string'?nextSpeaker:'',messageId:nextMessageId ?? messageId ?? null,paragraphIndex:Number.isInteger(nextParagraphIndex)?nextParagraphIndex:Number.isInteger(paragraphIndex) && (nextMessageId ?? messageId)===messageId?paragraphIndex+1:null};
-          nextCueWork=loadParagraphCues(nextText, snapshot, next.speaker, ctrl.signal, carried, next.messageId, next.paragraphIndex).catch(() => {}).then(() => {
+          nextCueWork=loadParagraphCues(nextText, snapshot, next.speaker, ahead.signal, carried, next.messageId, next.paragraphIndex).catch(() => {}).then(() => {
             if(ctrl.signal.aborted || token!==revision)return;
             nextBatches=planAndBatchParagraph(nextText,snapshot,true,next.speaker,next.messageId,next.paragraphIndex);
             prefetchBeds(nextBatches);prefetchSpeech(currentBatchIndex);
@@ -5492,7 +5595,7 @@ export async function setup(ctx) {
         // cancellable by Stop, navigation and the caller until its queue drains.
         ctrl.choirFinished=true;
         void finishParagraphWork().finally(()=>{
-          paragraphPrefetchControllers.delete(ctrl);
+          paragraphPrefetchControllers.delete(ctrl);paragraphPrefetchControllers.delete(ahead);
           signal?.removeEventListener('abort',onAbort);
           if(!disposed)updateTransport();
         });
@@ -5540,7 +5643,7 @@ export async function setup(ctx) {
   unsubs.push(()=>{clearInterval(retentionTimer);document.removeEventListener('visibilitychange',returnToChoir);});
   const cleanup=()=>{
     if(disposed)return;disposed=true;loadVersion++;cancelAutoReplies();saveOnLeave();stop(false);
-    for(const done of [...pending.values()])done(abortError());
+    cancelPending();for(const done of [...pending.values()])done(abortError());
     unsubs.splice(0).forEach(fn=>fn());removeStyle();cleanupPlacements();
     try{audioDatabaseHandle?.close();}catch{}
     audioDatabaseHandle=null;audioDatabase=null;
