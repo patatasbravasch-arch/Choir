@@ -3,7 +3,7 @@ import { createSetupWizard, saveSetupSettings, ONBOARDING_KEY } from './setup.js
 import { ABYSSAL_THEME_CSS } from './abyssal-theme.js';
 import { hostUuid, cardAliases, sha256Hex, GEMINI_VOICES, OPENAI_VOICES, additionalVoices, apiErrorMessage, MAX_SPEECH_CHARS, MAX_CHANNEL_VOLUME, speechProviderFamily, speechRequestLimits, normalizeName, normalizeVoiceCatalogue, characterCardRoles, validateCardRoles, reconcileCardCast, unisonSpeakers, speechSourceUnits, mixUnisonAudio, speechDownloadWav, transcriptFromMessage, readableText, readAlongIndex, locatePassages, spokenLength, validateCastConfig, validatePlan, npcCastActor, parsePlanJson, speechBatches, groupedSpeechBatches, audioBytes, fastClassifyPlan, resolvePlannerMode, attributionPlan, restoreAttribution, passageKey, mixerVolume, loudnessGain, castExport, castImport, applySoundCues, cueOffset, sfxCueOffset, transcriptLines, withoutLines } from './core.js';
 import { normalizeSpeedSliderMax, normalizePlaybackRate, normalizeVoiceGap, speakerPlaybackRate, effectivePlaybackRate, browserPlaybackRate, PLAYBACK_RATE_LIMITS, VOICE_GAP_LIMITS } from './core.js';
-import { escapePattern, soundQueryFallbacks, speechLookaheadEnd, backendRequestKind, LIMITED_SPEECH_PEAK, softClipCurve, spaceSoundEffects, readInjectedPlan, injectedCastRows, injectedSoundCues, soundSourceSegments, moveSoundCues, injectedSkipLines } from './core.js';
+import { musicMp3Header, escapePattern, soundQueryFallbacks, speechLookaheadEnd, backendRequestKind, LIMITED_SPEECH_PEAK, softClipCurve, spaceSoundEffects, readInjectedPlan, injectedCastRows, injectedSoundCues, soundSourceSegments, moveSoundCues, injectedSkipLines } from './core.js';
 import { createPlayedAudioCapture, playedAudioFilename, createWavArchive } from './played-audio.js';
 import { characterDeliveryMode, voiceDelivery, normalizeActingIntensity, ACTING_INTENSITY_LEVELS, normalizeMixerColumns, normalizeMixerVolumeLimits } from './delivery.js';
 import { createDrawerNavigation, DRAWER_UI_CSS } from './drawer-ui.js';
@@ -4098,10 +4098,15 @@ export async function setup(ctx) {
       saveQueue=Promise.all([saveQueue,saving]).then(()=>{});
       return saveQueue;
     };
-    // Beds load beside the speech queue, so a slow download never delays the words.
-    const bedLoads=new Map();
+    // Beds load beside the speech queue, so a slow download never delays the words. Music tracks
+    // load one at a time in the order they are heard: three at once made the opening track arrive
+    // last (11 s in testing) and slowed speech. Freesound ambience stays parallel, since Freesound
+    // limits each download's speed on its own.
+    const bedLoads=new Map();let musicChain=Promise.resolve();
     const loadBed=index=>{
-      if(!bedLoads.has(index))bedLoads.set(index,(async()=>{
+      if(!bedLoads.has(index)){
+        const queued=segments[index].kind==='music'?musicChain:Promise.resolve();
+        const load=queued.then(async()=>{
         const seg=segments[index],key=cacheKey(seg,snapshot);
         const signal=seg.kind==='music' && continuousMusic()?bedPrefetch.signal:ctrl.signal;
         const source=passages[key] ||= await fetchFoleyAudio(seg,snapshot,signal);
@@ -4110,7 +4115,10 @@ export async function setup(ctx) {
         if(seg.kind==='music')await musicAudioBlob(source,signal);
         blobs[index]=source;
         void persist();return blobs[index];
-      })().catch(error=>{if(!ctrl.signal.aborted && token===revision)warnFoley(error);throw error;}));
+        });
+        if(segments[index].kind==='music')musicChain=load.catch(()=>{});
+        bedLoads.set(index,load.catch(error=>{if(!ctrl.signal.aborted && token===revision)warnFoley(error);throw error;}));
+      }
       return bedLoads.get(index);
     };
 
@@ -5086,19 +5094,59 @@ export async function setup(ctx) {
     },64);
   }
 
-  const musicAudioLoads=new WeakMap();
+  // A music track downloads once per address and is shared: replies that pick the same track reuse
+  // it, and a download keeps going when the reply that asked for it ends, so a slow phone link
+  // finishes the track for the next reply instead of starting it over every time. The last few
+  // tracks stay in memory; the page's teardown stops downloads still running.
+  const MUSIC_KEEP=4,MUSIC_DOWNLOAD_MS=150000,musicDownloads=new Map(),musicTeardown=new AbortController();
+  unsubs.push(()=>musicTeardown.abort());
+  const waitWithSignal=(promise,signal)=>!signal?promise:signal.aborted?Promise.reject(abortError()):new Promise((resolve,reject)=>{
+    const stop=()=>reject(abortError());signal.addEventListener('abort',stop,{once:true});
+    promise.then(value=>{signal.removeEventListener('abort',stop);resolve(value);},error=>{signal.removeEventListener('abort',stop);reject(error);});
+  });
+  function downloadMusic(url){
+    const kept=musicDownloads.get(url);
+    if(kept){musicDownloads.delete(url);musicDownloads.set(url,kept);return kept;}
+    const promise=musicTrackBlob(url);
+    promise.catch(()=>{if(musicDownloads.get(url)===promise)musicDownloads.delete(url);});
+    musicDownloads.set(url,promise);
+    for(const old of musicDownloads.keys()){if(musicDownloads.size<=MUSIC_KEEP)break;if(old!==url)musicDownloads.delete(old);}
+    return promise;
+  }
+  // The backend fetches the track once and hands back a same-origin address: the page downloads
+  // plain binary. An expired copy (404) is fetched again; any other failure, or an older backend,
+  // falls back to the bytes inside the reply.
+  async function musicTrackBlob(url){
+    const stop=new AbortController(),timer=setTimeout(()=>stop.abort(),MUSIC_DOWNLOAD_MS),end=()=>stop.abort();
+    musicTeardown.signal.addEventListener('abort',end,{once:true});
+    const signal=stop.signal;
+    try{
+      let reply=await rpc('musicAudio',{url},signal,MUSIC_DOWNLOAD_MS);
+      for(let attempt=0;reply?.downloadUrl && attempt<2;attempt++){
+        if(typeof reply.downloadUrl!=='string' || !/^\/(?!\/)/.test(reply.downloadUrl))break;
+        let response;
+        try{response=await fetch(reply.downloadUrl,{credentials:'include',signal});}
+        catch(error){if(signal.aborted)throw error;break;}
+        if(response.ok){
+          const bytes=new Uint8Array(await response.arrayBuffer());signal.throwIfAborted();
+          if(!musicMp3Header(bytes))throw new Error('The music download is not a valid MP3 file.');
+          return new Blob([bytes],{type:'audio/mpeg'});
+        }
+        if(response.status!==404 || attempt)break;
+        reply=await rpc('musicAudio',{url,refresh:true},signal,MUSIC_DOWNLOAD_MS);
+      }
+      if(reply?.downloadUrl)reply=await rpc('musicAudio',{url,inline:true},signal,MUSIC_DOWNLOAD_MS);
+      signal.throwIfAborted();
+      const audio=audioBytes(reply.base64,reply.mimeType);return new Blob([audio.data],{type:audio.mimeType});
+    }finally{clearTimeout(timer);musicTeardown.signal.removeEventListener('abort',end);}
+  }
   async function musicAudioBlob(track,signal){
     if(track instanceof Blob)return track;
     if(track.blob)return track.blob;
-    const pending=musicAudioLoads.get(track);if(pending && !pending.signal.aborted)return pending.promise;
-    const entry={signal};entry.promise=(async()=>{
-      let blob;
-      if(track.url?.startsWith('blob:'))blob=await fetch(track.url,{signal}).then(response=>response.blob());
-      else{const result=await rpc('musicAudio',{url:track.url},signal,150000);signal.throwIfAborted();const audio=audioBytes(result.base64,result.mimeType);blob=new Blob([audio.data],{type:audio.mimeType});}
-      signal.throwIfAborted();if(!blob.size)throw new Error('The music track was empty.');
-      return track.blob=blob;
-    })();musicAudioLoads.set(track,entry);
-    try{return await entry.promise;}finally{if(musicAudioLoads.get(track)===entry)musicAudioLoads.delete(track);}
+    // Recordings saved by older versions may still name a blob: address.
+    const blob=track.url?.startsWith('blob:')?await fetch(track.url,{signal}).then(response=>response.blob()):await waitWithSignal(downloadMusic(track.url),signal);
+    signal?.throwIfAborted();if(!blob.size)throw new Error('The music track was empty.');
+    return track.blob=blob;
   }
   // Select once; the host proxies music audio so Web Audio can include it in
   // the same mix heard through the speakers. Existing URL caches also work.
