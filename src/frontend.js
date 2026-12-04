@@ -3311,11 +3311,13 @@ export async function setup(ctx) {
   // The non-story check runs once per cleaned transcript. Its saved line numbers give every later
   // read of the reply the same text; without a signal only the saved result is used.
   const skipChecks=new Map();
+  // Cast names and aliases: "Mira: \"Hi.\"" is script-style dialogue, not a meta label.
+  const castNames=()=>{try{const cast=casting(config);return [...cast.fixed,...cast.npcs].flatMap(actor=>[actor.speaker,...(actor.aliases || [])]).filter(Boolean);}catch{return [];}};
   async function storyTranscript(transcript,signal,written=null){
     if(!transcript || config?.skipMeta===false || resolvePlannerMode(config)==='heuristic')return transcript;
     const key=`skip:${await sha256Hex(transcript)}`;
     // A reply written with Choir's block lists its own non-story lines: no check needed.
-    let skip=written?injectedSkipLines(transcriptLines(transcript),written):skipChecks.has(key)?skipChecks.get(key):await ctx.settings.get(key).catch(()=>null);
+    let skip=written?injectedSkipLines(transcriptLines(transcript),written,castNames()):skipChecks.has(key)?skipChecks.get(key):await ctx.settings.get(key).catch(()=>null);
     if(!Array.isArray(skip) && signal){
       status('Checking for non-story blocks…');
       try{
@@ -3353,7 +3355,7 @@ export async function setup(ctx) {
     // A recording made from the reply's own note keeps matching after Plan inside the reply is
     // turned off or the planner changes; one made without it matches the current reading.
     const readings=[await storyTranscript(filtered,undefined,writtenPlan(content))];
-    if(block)readings.push(withoutLines(filtered,injectedSkipLines(transcriptLines(filtered),block)));
+    if(block)readings.push(withoutLines(filtered,injectedSkipLines(transcriptLines(filtered),block,castNames())));
     const saved=recording.transcript ?? recording.segments?.map(segment=>segment.text).join(' ');
     const canonical=text=>String(text || '').replace(/\s+/g,' ').trim();
     const name=readings.some(text=>/\{\{\s*user\s*\}\}/i.test(text))?await personaName():null;

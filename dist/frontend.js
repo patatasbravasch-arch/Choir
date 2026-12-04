@@ -713,8 +713,15 @@ function unisonSpeakers(transcript,unit,config) {
   const following=transcript.slice(unit.end).split(/[.!?\n"“”«»「」『』„]/)[0];
   const preceding=transcript.slice(Math.max(0,unit.start-400),unit.start).split(/["“”«»「」『』„]/).at(-1);
   const verbs=new RegExp(SPEECH_VERBS.source,'i');
-  const collective=/\b(?:in (?:perfect |complete )?unison|together|simultaneously)\b/i;
-  const tag=[following,preceding.split(/[.!?\n]/).at(-1)].find(text=>text.length<=250 && verbs.test(text) && collective.test(text));
+  // The collective word must go with the speech verb ("said together", "Together, they said");
+  // "she said, pulling herself together" or "hands together and said" is one speaker.
+  const COLLECTIVE='(?:in (?:perfect |complete )?unison|together|simultaneously)';
+  const sharedTag=text=>{
+    const verb=verbs.exec(text);if(!verb)return false;
+    const after=text.slice(verb.index+verb[0].length),before=text.slice(0,verb.index).split(/[.!?;\n]/).at(-1);
+    return new RegExp(`^(?:\\s+\\p{L}+){0,2}?\\s+${COLLECTIVE}\\b`,'iu').test(after) || new RegExp(`^\\s*${COLLECTIVE}\\b`,'i').test(before);
+  };
+  const tag=[following,preceding.split(/[.!?\n]/).at(-1)].find(text=>text.length<=250 && sharedTag(text));
   if(!tag)return null;
   const cast=[...(config.fixed || []),...(config.npcs || [])].filter(actor=>normalizeName(actor.speaker)!=='narrator');
   const mentions=text=>cast.flatMap(actor=>[actor.speaker,...(actor.aliases || [])].flatMap(name=>name?[...text.matchAll(new RegExp(`(?<![\\p{L}\\p{N}_])${escapePattern(name)}(?![\\p{L}\\p{N}_])`,'giu'))].map(match=>({speaker:actor.speaker,start:match.index,end:match.index+match[0].length})):[])).sort((a,b)=>a.start-b.start || b.end-a.end).filter((match,index,list)=>!list.slice(0,index).some(previous=>previous.start<=match.start && previous.end>=match.end));
@@ -1144,38 +1151,42 @@ function speechSourceUnits(transcript) {
   // no spaces at all. Feet-and-inches (6'2", 6' 2") are always marks.
   // A straight quote ends at its partner or, when a speech runs on to the next
   // paragraph without closing (the novel convention), at the paragraph's end; never across one.
-  const feet=at=>/\d['\u2019]\s?\d{1,2}$/.test(transcript.slice(Math.max(0,at-7),at));
-  const afterDigit=at=>/\d/.test(transcript[at-1] || '');
+  // A paragraph mixing straight and curly double quotes (a reply edited on a phone, or two
+  // models) is read as all straight, so “Hello," and "Bye,” pair up instead of swallowing the
+  // narration between them. One character for one: positions still match the original text.
+  const scan=/"/.test(transcript) && /[“”]/.test(transcript)?transcript.split(/(\n[ \t]*\n)/).map(part=>/"/.test(part) && /[“”]/.test(part)?part.replace(/[“”]/g,'"'):part).join(''):transcript;
+  const feet=at=>/\d['\u2019]\s?\d{1,2}$/.test(scan.slice(Math.max(0,at-7),at));
+  const afterDigit=at=>/\d/.test(scan[at-1] || '');
   // Each paragraph is scored once, backwards and without recursion: closed[i] and opened[i]
   // are the fewest implausible marks from its i-th quote mark onward in either state.
   const scored=new Map();
   const paragraphScore=stop=>{
     if(scored.has(stop))return scored.get(stop);
     let start=0;
-    for(let i=stop-1;i>0 && !start;i--)if(transcript[i]==='\n'){let j=i-1;while(j>=0 && /[ \t]/.test(transcript[j]))j--;if(j>=0 && transcript[j]==='\n')start=i+1;}
-    const marks=[];for(let index=transcript.indexOf('"',start);index>=0 && index<stop;index=transcript.indexOf('"',index+1))marks.push(index);
-    const closed=new Array(marks.length+1),opened=new Array(marks.length+1),blank=index=>index>=stop || /\s/.test(transcript[index]);
+    for(let i=stop-1;i>0 && !start;i--)if(scan[i]==='\n'){let j=i-1;while(j>=0 && /[ \t]/.test(scan[j]))j--;if(j>=0 && scan[j]==='\n')start=i+1;}
+    const marks=[];for(let index=scan.indexOf('"',start);index>=0 && index<stop;index=scan.indexOf('"',index+1))marks.push(index);
+    const closed=new Array(marks.length+1),opened=new Array(marks.length+1),blank=index=>index>=stop || /\s/.test(scan[index]);
     closed[marks.length]=0;opened[marks.length]=1;
     for(let i=marks.length-1;i>=0;i--){
       const mark=marks[i];
       if(afterDigit(mark)){closed[i]=closed[i+1];opened[i]=Math.min(opened[i+1],feet(mark)?Infinity:closed[i+1]);}
-      else{closed[i]=(blank(mark+1)?1:0)+opened[i+1];opened[i]=(/\s/.test(transcript[mark-1] || '')?1:0)+closed[i+1];}
+      else{closed[i]=(blank(mark+1)?1:0)+opened[i+1];opened[i]=(/\s/.test(scan[mark-1] || '')?1:0)+closed[i+1];}
     }
     const score={position:new Map(marks.map((mark,i)=>[mark,i])),closed,opened};scored.set(stop,score);return score;
   };
   const closesQuote=at=>{
     const blankLine=/\n[ \t]*\n/g;blankLine.lastIndex=at+1;
-    const stop=blankLine.exec(transcript)?.index ?? transcript.length;
+    const stop=blankLine.exec(scan)?.index ?? scan.length;
     const {position,closed,opened}=paragraphScore(stop),next=position.get(at)+1;
     return closed[next]<=opened[next];
   };
   let open=false,closedAt=-2;
-  const masked=transcript.replace(/\n[ \t]*\n|"/g,(mark,at)=>{
+  const masked=scan.replace(/\n[ \t]*\n|"/g,(mark,at)=>{
     if(mark!=='"'){open=false;return mark;}
     // A doubled opening mark (""Hello," she said) opens once: the extra one is ignored.
-    if(!open && transcript[at+1]==='"' && /[^\s"]/u.test(transcript[at+2] || '') && (at===0 || /\s/.test(transcript[at-1])))return '';
+    if(!open && scan[at+1]==='"' && /[^\s"]/u.test(scan[at+2] || '') && (at===0 || /\s/.test(scan[at-1])))return '';
     // A doubled closing mark ("Hello,"" she said) closes once.
-    if(!open && closedAt===at-1 && !/[\p{L}\p{N}]/u.test(transcript[at+1] || ''))return '';
+    if(!open && closedAt===at-1 && !/[\p{L}\p{N}]/u.test(scan[at+1] || ''))return '';
     if(afterDigit(at) && (!open || feet(at) || !closesQuote(at)))return '';
     open=!open;if(!open)closedAt=at;return mark;
   });
@@ -1524,18 +1535,29 @@ const emptyCast=()=>({speakers:new Map(),styles:new Map(),npcs:new Map(),languag
 // right beside the quote. Only a cast member's name counts (pronouns and unknown names say
 // nothing), and two tags naming different people cancel out. "Hannah had said" is no tag.
 const TAG_NAME='([\\p{Lu}][\\p{L}\\p{M}\'’-]*(?:\\s+[\\p{Lu}][\\p{L}\\p{M}\'’-]*){0,2})';
+const REPLY_VERB=/^(?:answer|answers|answered|reply|replies|replied|retort|retorts|retorted)$/i;
+const INTERRUPT_VERB=/^(?:interrupt|interrupts|interrupted|interject|interjects|interjected)$/i;
 function taggedSpeaker(transcript,unit,resolve){
   if(unit?.kind!=='dialogue')return null;
   const verbs=SPEECH_VERBS.source,after=transcript.slice(unit.end,unit.end+80).split('\n')[0],before=transcript.slice(Math.max(0,unit.start-80),unit.start).split('\n').at(-1);
   // A quote ending in a full stop ends its sentence: in '"Wait." Alice said, "Go."' the tag
   // that follows introduces the next quote. Only ",", "!", "?", "…" or a dash lead into a tag.
-  const leadsIntoTag=/[,!?…—–-]$/.test(unit.text.replace(/["”“»«」』]+$/,'').trimEnd());
-  const names=[
-    leadsIntoTag && new RegExp(`^[\\s,]*${TAG_NAME}\\s+${verbs}`,'u').exec(after)?.[1],
-    leadsIntoTag && new RegExp(`^[\\s,]*${verbs}\\s+${TAG_NAME}(?![\\p{L}'’])`,'u').exec(after)?.[1],
-    // "Hannah said softly, " leads into the quote; "Alice said nothing, and Bob smiled:" does not.
-    new RegExp(`${TAG_NAME}\\s+${verbs}[^.!?"“”«»,:]{0,25}[,:]\\s*$`,'u').exec(before)?.[1]
-  ].filter(Boolean);
+  const ending=unit.text.replace(/["”“»«」』]+$/,'').trimEnd().slice(-1),leadsIntoTag=/[,!?…—–-]/.test(ending);
+  // After a question or exclamation, "Hannah answered" is the other person's reply; after a
+  // broken-off line, "Hannah interrupted" cuts in; "Weston said nothing" says nothing at all.
+  const usable=(verb,rest='')=>!/^\s+(?:nothing|not\b|no\b|little\b)/i.test(rest) && !(/[!?]/.test(ending) && REPLY_VERB.test(verb)) && !(/[…—–-]/.test(ending) && INTERRUPT_VERB.test(verb));
+  const names=[];
+  if(leadsIntoTag){
+    const named=new RegExp(`^[\\s,]*${TAG_NAME}\\s+(${verbs})(.{0,12})`,'u').exec(after);
+    if(named && usable(named[2],named[3]))names.push(named[1]);
+    const inverted=new RegExp(`^[\\s,]*(${verbs})\\s+${TAG_NAME}(?![\\p{L}'’])`,'u').exec(after);
+    if(inverted && usable(inverted[1]))names.push(inverted[2]);
+  }
+  // Before the quote only its own clause counts: in "Hannah asked and he said," or "Hannah yelled
+  // until Weston said," the speaker is in the last clause, and "what Hannah said:" quotes her.
+  const clause=before.split(/[.!?;]|\b(?:and|but|or|until|while|when|so|then|because|after|before|whereas)\b/i).at(-1);
+  const leading=new RegExp(`^\\s*(?:[^,"“”«»]*,\\s*)?${TAG_NAME}\\s+(${verbs})[^.!?"“”«»,:]{0,25}[,:]\\s*$`,'u').exec(clause);
+  if(leading && !/\b(?:what|that|whatever|how)\s*$/i.test(clause.slice(0,clause.indexOf(leading[1]))))names.push(leading[1]);
   // A capitalized sentence opener ("Then Hannah said") is tried without its first words too.
   const actors=names.map(name=>{const words=name.split(/\s+/);for(let from=0;from<words.length;from++){const part=words.slice(from).join(' ');if(part!=='I'){const actor=resolve(part);if(actor)return actor;}}return null;});
   const found=[...new Set(actors.filter(Boolean))];
@@ -2010,7 +2032,10 @@ const SILENT_SOUND=/\b(?:hands?\s+(?:in(?:to)?\s+)?(?:\w+\s+)?pockets?|nods?|nod
 // "sharp intake of breath" would play the sound twice. Words also used for things (an engine hum,
 // a floor groan, crowd chatter, a bird's cry) are left out, so those effects still play.
 const VOCAL_SOUND=/\b(?:breath(?:e|es|ing|s)?|inhales?|inhaling|exhales?|exhaling|gasp(?:s|ing)?|sigh(?:s|ing)?|laugh(?:s|ing|ter)?|giggl(?:e|es|ing)|chuckl(?:e|es|ing)|snicker(?:s|ing)?|scream(?:s|ing)?|shout(?:s|ing)?|yell(?:s|ing)?|sob(?:s|bing)?|whimper(?:s|ing)?|whisper(?:s|ing)?|cough(?:s|ing)?|sneez(?:e|es|ing)|yawn(?:s|ing)?|speech|voices?|talking)\b/i;
-const skippedEffectQuery=query=>SILENT_SOUND.test(String(query || '')) || VOCAL_SOUND.test(String(query || ''));
+// The same words name animal and object sounds ("dog whimper", "kettle screaming", "engine
+// coughing", "audience laughter"); with such a source named, the effect stays.
+const NON_VOICE_SOURCE=/\b(?:dogs?|pupp(?:y|ies)|wol(?:f|ves)|cats?|kittens?|horses?|birds?|hawks?|eagles?|crows?|owls?|seagulls?|gulls?|parrots?|ravens?|bears?|lions?|tigers?|dragons?|monsters?|creatures?|beasts?|zombies?|ghosts?|cows?|pigs?|sheep|goats?|chickens?|roosters?|monkeys?|apes?|babies|baby|crowds?|audiences?|people|children|kids|kettles?|engines?|cars?|trucks?|motors?|brakes?|tires?|machines?|radios?|tv|television|wind|storm|steam|pipes?|metal|wood|floors?|doors?|hinges?|trains?|whistles?|sirens?|bellows)\b/i;
+const skippedEffectQuery=query=>{const text=String(query || '');return SILENT_SOUND.test(text) || VOCAL_SOUND.test(text) && !NON_VOICE_SOURCE.test(text);};
 
 function segmentSoundCues(value, text, kind='sfx') {
   const cues = (Array.isArray(value) ? value : value ? [value] : []).flatMap(cue => {
@@ -2053,7 +2078,7 @@ function musicMp3Header(bytes){
 const SUNG_MUSIC = /\b(?:voices?|vocals?|vocalist|singers?|singing)\b/i;
 const SUNG_REQUEST = /^(?:voices?|vocals?|vocalist|singers?|singing|songs?|choirs?|chants?|chanting)$/;
 const musicKeyword = word => {
-  const forms = [...new Set([word, word.replace(/s$/, '')])].filter(Boolean).map(escapePattern);
+  const forms = [...new Set([word, word.length > 4 && !/(?:ss|us|is)$/.test(word) ? word.replace(/s$/, '') : word])].filter(Boolean).map(escapePattern);
   return new RegExp(`(?<![\\p{L}\\p{N}])(?:${forms.join('|')})(?:s|es)?(?![\\p{L}\\p{N}])`, 'iu');
 };
 function rankMusic(pieces, {feels=[], genres=[], keywords=[]}={}, n=10) {
@@ -2180,13 +2205,26 @@ function moveSoundCues({cues=[], ambience=[], music=[]}={}, from, to, transcript
     spans.push(at < 0 ? null : {end:at + text.length});
     if (at >= 0) cursor = at + text.length;
   }
+  // The same words twice in one piece mean their next occurrence for each later cue.
+  const seen = new Map();
   const place = entries => entries.flatMap(entry => {
     const source = from[entry.segment];
     if (!source) return [];
-    const at = source.start + Math.max(0, cueOffset(source.text, entry.trigger));
+    const key = JSON.stringify([entry.segment, String(entry.trigger || '').toLowerCase()]), after = seen.get(key) ?? -1;
+    let offset = Math.max(0, cueOffset(source.text, entry.trigger));
+    if (entry.trigger && after >= 0) { const next = cueOffset(source.text.slice(after + 1), entry.trigger); if (next >= 0) offset = after + 1 + next; }
+    if (entry.trigger) seen.set(key, offset);
+    const at = source.start + offset;
     let index = spans.findIndex(span => span && at < span.end);
+    const text = index >= 0 ? String(to[index].text || '') : '';
+    if (index >= 0 && entry.trigger && cueOffset(text, entry.trigger) < 0) {
+      // Words that run across two plan segments start the cue at their first words.
+      const start = spans[index].end - text.length, local = at - start;
+      const words = local >= 0 && local < text.length ? text.slice(local).trim().split(/\s+/).slice(0, 4).join(' ') : '';
+      if (words && cueOffset(text, words) >= 0) return [{...entry, trigger:words, segment:index}];
+    }
     // A plan segment without the cue's words gives way to the nearest one that has them.
-    if (index < 0 || entry.trigger && cueOffset(String(to[index].text || ''), entry.trigger) < 0) {
+    if (index < 0 || entry.trigger && cueOffset(text, entry.trigger) < 0) {
       const holding = to.flatMap((segment, i) => !entry.trigger || cueOffset(String(segment.text || ''), entry.trigger) >= 0 ? [i] : []);
       if (!holding.length) return [];
       index = holding.reduce((best, i) => Math.abs(i - index) < Math.abs(best - index) ? i : best);
@@ -2233,7 +2271,8 @@ function readInjectedPlan(content) {
     else if(/^Q\d+$/.test(tag) && parts[1])quotes.set(Number(tag.slice(1)),{speaker:parts[1],style:parts[2] || '',opening:parts[3] || ''});
     else if(tag==='NPC' && parts[1] && parts[2])npcs.push(parts.slice(1,4));
     else if((tag==='SFX' || tag==='AMB') && parts[1] && parts[2])(tag==='SFX'?sfx:ambience).push({query:parts[1],trigger:parts[2].replace(/^["“'‘]+|["”'’]+$/g,'')});
-    else if(tag==='SKIP' && parts[1])skip.push(parts[1].replace(/^["“'‘]+|["”'’]+$/g,''));
+    // A tracker line's first words often hold its own | separators: keep the whole row.
+    else if(tag==='SKIP' && parts[1])skip.push(line.trim().replace(/^[-* ]+/,'').replace(/^SKIP\s*\|/i,'').trim().replace(/^["“'‘]+|["”'’]+$/g,''));
     else if(tag==='LANG' && /^[a-z]{2}$/i.test(parts[1] || ''))language=parts[1].toLowerCase();
   }
   return quotes.size || sfx.length || ambience.length || skip.length || language?{quotes,npcs,sfx,ambience,skip,language}:null;
@@ -2301,7 +2340,13 @@ function injectedSoundCues(segments, plan) {
     const used=new Map();
     return entries.flatMap(entry=>{
       const key=String(entry.trigger || '').toLowerCase().replace(/\s+/g,' ').trim(),from=(used.get(key) ?? -1)+1;
-      const segment=segments.findIndex((item,index)=>index>=from && cueOffset(String(item.text || ''),entry.trigger)>=0);
+      // An exact match comes first, and for an effect a narration line before a quote that
+      // holds the same words: in '"Shut the door," Hannah said. Weston shut the door.' the
+      // slam belongs to Weston's action.
+      const holding=segments.flatMap((item,index)=>index>=from && cueOffset(String(item.text || ''),entry.trigger)>=0?[index]:[]);
+      const exact=holding.filter(index=>String(segments[index].text || '').includes(entry.trigger));
+      const narrated=(entries===plan.sfx?exact.filter(index=>!/^\s*["“«「『„]/.test(String(segments[index].text || ''))):[]);
+      const segment=narrated[0] ?? exact[0] ?? holding[0] ?? -1;
       if(segment<0 || entries===plan.sfx && skippedEffectQuery(entry.query))return [];
       used.set(key,segment);
       return [{segment,trigger:entry.trigger,query:entry.query}];
@@ -2315,10 +2360,15 @@ function injectedSoundCues(segments, plan) {
 // cutting story is worse than reading a meta line, so a line with dialogue, a full sentence of
 // six words or more, or any line of 80 characters or more is story unless it starts like markup,
 // a list or a label ("Status:", "Author note:") or holds a tracker's | separators.
+// A label ("Thoughts:", "Location:", "Recap:") or a stat ("45/100") marks a meta line even with
+// quotes in it; a label that is a cast member's name ("Mira: \"Hi.\"") is script-style dialogue.
 const META_LINE_START=/^\s*(?:[\[\(\{<#|•·=~]|[-*]\s|\d+[.)]\s)/;
-function storyLikeLine(line){
+function storyLikeLine(line,names=[]){
   const text=String(line || '').trim(),dialogue=/["“”«»「」『』„]/.test(text);
-  if(META_LINE_START.test(text) || text.includes('|') || !dialogue && /^[^:]{1,30}:/.test(text.replace(/^[*_~\s]+/,'')))return false;
+  // "She whispered: \"Come.\"" or "She had one rule: never look back." are narration, not labels.
+  const label=/^(?!(?:he|she|they|i|we|you|it|his|her|their|my|our|the|a|an|then|and|but|so)\b)([^:"“”«»]{1,30}):/i.exec(text.replace(/^[*_~\s]+/,''))?.[1];
+  const castLabel=label && Array.isArray(names) && names.some(name=>normalizeName(name)===normalizeName(label));
+  if(META_LINE_START.test(text) || text.includes('|') || /\d+\s*\/\s*\d+/.test(text) || label && !castLabel)return false;
   const words=text.split(/\s+/).filter(word=>/\p{L}/u.test(word)).length;
   // Roleplay actions in *asterisks* end after the emphasis marks.
   return dialogue || text.length>=80 || words>=6 && /[.!?…]["”’)\]]?$/.test(text.replace(/[*_~]+$/,''));
@@ -2326,11 +2376,13 @@ function storyLikeLine(line){
 
 // SKIP rows name the first words of lines that are not story (trackers, stat
 // lists, headers); they replace the non-story check for this reply.
-function injectedSkipLines(lines, plan) {
-  const starts=(plan?.skip || []).map(plainWords).filter(start=>start.length);
+function injectedSkipLines(lines, plan, names=[]) {
+  // A model counts "Mira — Mood:" or "Day 3 | 21:40" as four words; without the dash or bar
+  // they are three, so the row's own spacing decides whether it names a whole line or its start.
+  const starts=(plan?.skip || []).map(row=>({words:plainWords(row),tokens:String(row).trim().split(/\s+/).length})).filter(start=>start.words.length);
   // Rows copy a line's first 4 words, so a shorter row names a whole short line:
   // "SKIP|Anna" (a stat-block name) must not drop "Anna walked into the tavern."
-  return lines.flatMap((line,index)=>{const own=plainWords(line);return !storyLikeLine(line) && starts.some(start=>start.every((word,at)=>own[at]===word) && (start.length>=4 || own.length===start.length))?[index]:[];});
+  return lines.flatMap((line,index)=>{const own=plainWords(line);return !storyLikeLine(line,names) && starts.some(({words,tokens})=>words.every((word,at)=>own[at]===word) && (tokens>=4 || own.length===words.length))?[index]:[];});
 }
 
 // Sent with every roleplay generation, so it asks only for rows Choir will use: SKIP when
@@ -7034,11 +7086,13 @@ export async function setup(ctx) {
   // The non-story check runs once per cleaned transcript. Its saved line numbers give every later
   // read of the reply the same text; without a signal only the saved result is used.
   const skipChecks=new Map();
+  // Cast names and aliases: "Mira: \"Hi.\"" is script-style dialogue, not a meta label.
+  const castNames=()=>{try{const cast=casting(config);return [...cast.fixed,...cast.npcs].flatMap(actor=>[actor.speaker,...(actor.aliases || [])]).filter(Boolean);}catch{return [];}};
   async function storyTranscript(transcript,signal,written=null){
     if(!transcript || config?.skipMeta===false || resolvePlannerMode(config)==='heuristic')return transcript;
     const key=`skip:${await sha256Hex(transcript)}`;
     // A reply written with Choir's block lists its own non-story lines: no check needed.
-    let skip=written?injectedSkipLines(transcriptLines(transcript),written):skipChecks.has(key)?skipChecks.get(key):await ctx.settings.get(key).catch(()=>null);
+    let skip=written?injectedSkipLines(transcriptLines(transcript),written,castNames()):skipChecks.has(key)?skipChecks.get(key):await ctx.settings.get(key).catch(()=>null);
     if(!Array.isArray(skip) && signal){
       status('Checking for non-story blocks…');
       try{
@@ -7076,7 +7130,7 @@ export async function setup(ctx) {
     // A recording made from the reply's own note keeps matching after Plan inside the reply is
     // turned off or the planner changes; one made without it matches the current reading.
     const readings=[await storyTranscript(filtered,undefined,writtenPlan(content))];
-    if(block)readings.push(withoutLines(filtered,injectedSkipLines(transcriptLines(filtered),block)));
+    if(block)readings.push(withoutLines(filtered,injectedSkipLines(transcriptLines(filtered),block,castNames())));
     const saved=recording.transcript ?? recording.segments?.map(segment=>segment.text).join(' ');
     const canonical=text=>String(text || '').replace(/\s+/g,' ').trim();
     const name=readings.some(text=>/\{\{\s*user\s*\}\}/i.test(text))?await personaName():null;

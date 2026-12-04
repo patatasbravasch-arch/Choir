@@ -1473,3 +1473,82 @@ test('a plural sound search that finds nothing is tried in the singular',async()
   assert.deepEqual(soundQueryFallbacks('flies buzz'),['flies buzz','fly buzz']);
   for(const query of ['glass clink','bus engine','door slam'])assert.deepEqual(soundQueryFallbacks(query),[query]);
 });
+
+test('a speech tag decides only from the clause beside the quote, never from a reply, an interruption or "said nothing"',async()=>{
+  const {castReply}=await import('../src/core.js');
+  const config={voices:[{id:'n'},{id:'w',gender:'male'},{id:'h',gender:'female'}],fixed:[{speaker:'Narrator',voice:'n',style:''},{speaker:'Weston',voice:'w',style:''},{speaker:'Hannah',voice:'h',style:''}],npcs:[],useStyle:false};
+  const speakers=async(text,answer)=>{const units=speechSourceUnits(text);const rows=units.filter(unit=>unit.kind==='dialogue').map(unit=>'D'+unit.id+'|'+answer+'|').join('\n');return (await castReply(text,config,'',async()=>rows)).segments.filter((segment,index)=>units[index].kind==='dialogue').map(segment=>segment.speaker);};
+  // Found by review: each of these overruled a correct planner answer.
+  for(const [text,answer] of [
+    ['Hannah asked and he said, "Yes."','Weston'],
+    ['Hannah called out and Weston answered, "Here!"','Weston'],
+    ['Hannah cried and Weston said, "It\'s okay."','Weston'],
+    ['Hannah yelled at him until Weston said, "Fine!"','Weston'],
+    ['Weston repeated what Hannah said: "We should go."','Weston'],
+    ['Weston leaned in. "Did you sleep?" Hannah answered with a shrug.','Weston'],
+    ['Hannah stood at the door. "Are you coming?" Weston said nothing, staring at the floor.','Hannah'],
+    ['Weston leaned in. "But I—" Hannah interrupted.','Weston']
+  ])assert.deepEqual(await speakers(text,answer),[answer],text);
+  // A real tag beside the quote still wins.
+  assert.deepEqual(await speakers('"I was hoping you would say that," Hannah whispered.','Weston'),['Hannah']);
+  assert.deepEqual(await speakers('"Did you sleep?" Hannah asked.','Weston'),['Hannah']);
+  assert.deepEqual(await speakers('Finally, Hannah said, "Go."','Weston'),['Hannah']);
+});
+
+test('"together" makes a group line only when it goes with the speech verb',async()=>{
+  const {unisonSpeakers}=await import('../src/core.js');
+  const config={fixed:[{speaker:'Narrator'},{speaker:'Anna'},{speaker:'Ben'}],npcs:[]};
+  const group=text=>unisonSpeakers(text,speechSourceUnits(text).find(unit=>unit.kind==='dialogue'),config);
+  for(const text of ['"I\'m fine," she said, pulling herself together.','"Okay," she said, pressing her lips together.','She clasped her hands together and said, "Please."'])assert.equal(group(text),null,text);
+  assert.deepEqual(group('Anna and Ben said together, "Yes!"'),['Anna','Ben']);
+  assert.deepEqual(group('Together, Anna and Ben said, "Go!"'),['Anna','Ben']);
+  assert.deepEqual(group('"Fine," Anna and Ben muttered in unison.'),['Anna','Ben']);
+});
+
+test('a paragraph mixing straight and curly quotes keeps each speaker\'s line apart',()=>{
+  const units=text=>speechSourceUnits(text).map(unit=>unit.kind[0]+':'+unit.text);
+  assert.deepEqual(units('“Hello," Hannah said. “Bye,” Weston said.'),['d:“Hello,"','n:Hannah said.','d:“Bye,”','n:Weston said.']);
+  assert.deepEqual(units('"Hello,” Hannah said. "Bye," Weston said.'),['d:"Hello,”','n:Hannah said.','d:"Bye,"','n:Weston said.']);
+  // Curly quotes alone, and other paragraphs, are unchanged.
+  assert.deepEqual(units('“Hi,” she said.\n\n"Yes," he said.'),['d:“Hi,”','n:she said.','d:"Yes,"','n:he said.']);
+});
+
+test('SKIP rows reach tracker and labelled lines, while story and script-style dialogue stay',async()=>{
+  const {injectedSkipLines,readInjectedPlan,storyLikeLine}=await import('../src/core.js');
+  for(const line of ['Thoughts: "I hope he notices me."','Location: "The Rusty Anchor" tavern, 10 PM','💕 Affection 45/100 — Hannah is starting to warm up to you a little more than before…','Status — HP 80/100, MP 20/50, Gold 150, Location: the old mill by the river at dusk','Option A: "Ask about the letter"'])assert.equal(storyLikeLine(line),false,line);
+  for(const line of ['She whispered: "Come here."','She had one rule: never look back, not even once.','He wiped his fingers on the rag. "I\'m on the other side of the river."'])assert.equal(storyLikeLine(line),true,line);
+  assert.equal(storyLikeLine('Mira: "Are you coming or not?"',['Mira']),true,'a cast member speaking in script style');
+  const lines=['Day 3 | 21:40 | Harbor Inn | Rain','📍 Location: Harbor Inn, Dock Street, Saltmere','Mira — Mood: tired | Trust: 40%','The rain kept falling on the harbor as the boats rocked.'];
+  const plan=readInjectedPlan('x<!--choir\nSKIP|Day 3 | 21:40\nSKIP|📍 Location: Harbor Inn,\nSKIP|Mira — Mood: tired\nSKIP|The rain kept falling\n-->');
+  assert.deepEqual(injectedSkipLines(lines,plan),[0,1,2]);
+});
+
+test('voice-sound effects are dropped, but animals and objects making those sounds still play',async()=>{
+  const {skippedEffectQuery}=await import('../src/core.js');
+  for(const query of ['dog whimper','hawk scream','dragon breath','kettle screaming','engine coughing','audience laughter','horse breathing','parrot talking'])assert.equal(skippedEffectQuery(query),false,query);
+  for(const query of ['sharp intake of breath','soft sigh','nervous laughter','coughing','whispering voices'])assert.equal(skippedEffectQuery(query),true,query);
+});
+
+test('music keywords keep short words whole: "news" is not "New"',()=>{
+  const piece=(title,extra={})=>({title,filename:title+'.mp3',feel:'Calming',genre:'22',length:'00:03:00',instruments:'',description:'',...extra});
+  assert.equal(rankMusic([piece('New Hope'),piece('Evening News',{description:'A news broadcast theme.'})],{keywords:['news']})[0].title,'Evening News');
+  assert.equal(rankMusic([piece('Drum Circle',{instruments:'Drum'}),piece('Quiet')],{keywords:['drums']})[0].title,'Drum Circle');
+});
+
+test('a sound effect from the note goes to the narration that holds its words, not an earlier quote',async()=>{
+  const {injectedSoundCues,readInjectedPlan}=await import('../src/core.js');
+  const segments=[{speaker:'Hannah',text:'"Shut the door,"'},{speaker:'Narrator',text:'Hannah said. Weston crossed the room and shut the door.'}];
+  const plan=readInjectedPlan('x<!--choir\nSFX|door slam|shut the door\n-->');
+  assert.deepEqual(injectedSoundCues(segments,plan).cues,[{segment:1,trigger:'shut the door',query:'door slam'}]);
+});
+
+test('sound cues moved onto the plan keep repeated words apart and survive words split across segments',async()=>{
+  const {soundSourceSegments,moveSoundCues}=await import('../src/core.js');
+  const transcript='The door opened. The wind howled. The door opened again.';
+  const source=soundSourceSegments(transcript);
+  const bySentence=[{text:'The door opened.'},{text:'The wind howled.'},{text:'The door opened again.'}];
+  const moved=moveSoundCues({cues:[{segment:0,trigger:'The door opened',query:'door creak'},{segment:0,trigger:'The door opened',query:'door slam'}]},source,bySentence,transcript);
+  assert.deepEqual(moved.cues.map(cue=>[cue.segment,cue.query]),[[0,'door creak'],[2,'door slam']]);
+  const crossing=moveSoundCues({cues:[{segment:0,trigger:'opened. The wind',query:'wind gust'}]},source,bySentence,transcript);
+  assert.equal(crossing.cues.length,1);assert.equal(crossing.cues[0].segment,0);
+});
