@@ -482,6 +482,10 @@ async function harness(mixerPreferences,mobile=false){
           if(state.skipError){backend({namespace:'choir',id:request.id,error:state.skipError});return;}
           result={skip:request.input.lines.flatMap((line,index)=>state.skipLines?.test(line)?[index]:[])};
         }
+        else if(request.action==='skipRules'){
+          if(state.skipRulesError){backend({namespace:'choir',id:request.id,error:state.skipRulesError});return;}
+          result=state.skipRules || {rules:[]};
+        }
         else if(request.action==='planJev'){backend({namespace:'choir',id:request.id,...(state.jevInvalid?{result:{}}:{error:'Jev classification failed: The object cannot be cloned'})});return;}
         else if(request.action==='plan' && state.cardTitlePlan){
           result=validatePlan({segments:speechSourceUnits(request.input.transcript).map(unit=>({text:unit.text,speaker:unit.kind==='narration'?'Narrator':unit.text.includes('Hello')?'Kellin Beckett || Toxic Fans':'Mikey Ross',voice:unit.kind==='narration'?'n':'g',style:unit.kind==='dialogue'?'Warm':''}))},request.input.transcript,request.input.config);
@@ -4959,5 +4963,51 @@ test('a group chat whose cards write aliases as text or gather too many still lo
   const cast=h.store.get('chat:chat-a').fixed;
   assert.ok(cast.every(actor=>(actor.aliases || []).length<=30 && (actor.aliases || []).every(alias=>alias.trim() && alias.length<=100)));
   assert.ok(cast.some(actor=>actor.speaker==='Levi Cline'));
+ }finally{await h.close();}
+});
+
+test('Find with LLM suggests skip rules from the latest replies, tries each first and adds only the ticked ones',async()=>{
+ const h=await harness();try{
+  h.message.content=['Mira laughed. "Fine, you win."','<sola_choices>','1. I take her hand and lead her out.','2. I ask about the letter.','</sola_choices>','<steel:steady>"Ninety seconds," he said.</steel:steady>','Active Pressures:'].join('\n');
+  h.state.skipRules={rules:[{kind:'TAG',rule:'sola_choices',reason:'<img src=x onerror=alert(1)> choice list'},{kind:'TAG',rule:'steel:steady',reason:'styling'},{kind:'TAG',rule:'nothing_here',reason:'absent'},{kind:'TEXT',rule:'ActivePressures:',reason:'label'}]};
+  assert.equal(h.$('findSkipRules').textContent,'Find with LLM');assert.equal(h.$('findSkipRules').type,'button');
+  // The status region stays in the page, empty, so screen readers announce its first message.
+  assert.equal(h.$('skipRuleStatus').hidden,false);assert.equal(h.$('skipRuleStatus').textContent,'');
+  h.$('findSkipRules').focus();h.$('findSkipRules').click();
+  await until(()=>!h.$('skipSuggestions').hidden);
+  const request=h.requests.find(request=>request.action==='skipRules');
+  assert.deepEqual(request.input.tags.map(tag=>tag.name),['sola_choices','steel:steady']);
+  assert.ok(request.input.lines.includes('Active Pressures:'));assert.ok('connectionId' in request.input);
+  // A rule that removes nothing is dropped; one that would cut dialogue starts unticked.
+  const boxes=[...h.$('skipSuggestionList').querySelectorAll('input[type="checkbox"]')];
+  assert.deepEqual(boxes.map(box=>[box.value,box.checked]),[['sola_choices',true],['steel:steady',false],['ActivePressures:',true]]);
+  // Focus left the button while it was disabled; it moves to the first suggestion.
+  assert.equal(h.root.ownerDocument.activeElement,boxes[0]);
+  assert.ok(boxes.every(box=>box.closest('label')));
+  assert.match(h.$('skipSuggestionList').textContent,/Also removes 1 line that reads like story/);
+  // The Planner's words are shown as text, never as markup.
+  assert.equal(h.$('skipSuggestionList').querySelector('img'),null);assert.match(h.$('skipSuggestionList').textContent,/<img src=x/);
+  assert.equal(h.$('skipSuggestions').querySelector('legend').textContent,'Suggested skip rules');
+  assert.equal(h.$('skipRuleStatus').getAttribute('role'),'status');assert.match(h.$('skipRuleStatus').textContent,/3 suggestions/);
+  boxes[2].checked=false;h.$('ignoredTags').value='payload';
+  h.$('addSkipRules').click();
+  assert.equal(h.$('ignoredTags').value,'payload, sola_choices');
+  assert.ok(h.$('skipSuggestions').hidden);assert.match(h.$('skipRuleStatus').textContent,/Added 1 rule/);
+  await until(()=>h.store.get('settings:global')?.ignoredTags==='payload, sola_choices');
+  // The note prompt learns the new tag rule, so the roleplay model writes no SKIP rows for that block.
+  await until(()=>h.injectContexts.some(context=>context.input.skipTags?.includes('sola_choices')));
+  // A failed call says why and leaves the button usable.
+  h.state.skipRulesError='Planner quota exhausted';h.$('findSkipRules').click();
+  await until(()=>/Could not find skip rules: Planner quota exhausted/.test(h.$('skipRuleStatus').textContent));
+  assert.ok(h.$('skipRuleStatus').classList.contains('et-error'));assert.equal(h.$('findSkipRules').disabled,false);
+ }finally{await h.close();}
+});
+
+test('Find with LLM makes no call when the latest replies hold only story',async()=>{
+ const h=await harness();try{
+  h.message.content='Mira laughed. "Fine, you win." The door closed behind them with a soft click.';
+  h.$('findSkipRules').click();await tick();
+  assert.match(h.$('skipRuleStatus').textContent,/only story/);
+  assert.equal(h.requests.filter(request=>request.action==='skipRules').length,0);
  }finally{await h.close();}
 });

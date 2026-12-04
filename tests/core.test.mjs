@@ -1552,3 +1552,65 @@ test('sound cues moved onto the plan keep repeated words apart and survive words
   const crossing=moveSoundCues({cues:[{segment:0,trigger:'opened. The wind',query:'wind gust'}]},source,bySentence,transcript);
   assert.equal(crossing.cues.length,1);assert.equal(crossing.cues[0].segment,0);
 });
+
+test('a skip rule with an underscore removes its whole tagged block, not only the line that opens it',()=>{
+  // Sola replies: "sola_hud" is a tag rule and a text marker. As a marker it deleted the line holding
+  // <sola_hud …> first, so the block lost its opening tag and the tracker inside was read aloud.
+  const reply=['She smiled. "Hi."','<sola_hud digest="Day 2 · Morning">','<bond>','Trust rose after the talk.','Pair: Laiyah & Ash','</bond>','</sola_hud>','The door closed.'].join('\n');
+  assert.equal(core.transcriptLines(core.transcriptFromMessage(reply,'sola_hud, fengine')).join('|'),'She smiled. "Hi."|The door closed.');
+  // A marker in capitals still drops its own line once the blocks are gone.
+  assert.equal(core.transcriptLines(core.transcriptFromMessage('GABI_MONITOR_START focus\n<sola_hud>\nx y z\n</sola_hud>\nShe ran.','sola_hud GABI_MONITOR_START')).join('|'),'She ran.');
+});
+
+test('a Choir note row that copies an HTML comment does not end the note',()=>{
+  const reply=['Mira waved. "Hello there."','<!-- HTML_START -->','<div class="dw-lap">HP 10</div>','<!--choir','Q1|Mira|warm|Hello there','SKIP|<!-- HTML_START -->','SKIP|{"mode":"scene-monitor"}','NPC|Kael Voss|male|middle-aged, dry','LANG|en','-->'].join('\n');
+  const plan=core.readInjectedPlan(reply);
+  assert.equal(plan.quotes.get(1).speaker,'Mira');assert.deepEqual(plan.npcs,[['Kael Voss','male','middle-aged, dry']]);assert.equal(plan.language,'en');
+  assert.equal(core.stripInjectedPlan(reply),['Mira waved. "Hello there."','<!-- HTML_START -->','<div class="dw-lap">HP 10</div>'].join('\n'));
+  // The rows after the copied comment are not read aloud.
+  assert.doesNotMatch(core.transcriptFromMessage(reply,''),/SKIP|NPC|LANG|-->/);
+  // A comment left open in a row is plain text: the note still ends at its own -->.
+  assert.equal(core.readInjectedPlan('"Hi."\n<!--choir\nQ1|Mira|warm|Hi\nSKIP|<!-- HTML\nLANG|fr\n-->\nAfter.').language,'fr');
+  // A note still streaming is not read, and is removed whole.
+  assert.equal(core.readInjectedPlan('"Hi."\n<!--choir\nQ1|Mira|warm|Hi\nSKIP|<!-- A -->'),null);
+  assert.equal(core.stripInjectedPlan('"Hi."\n<!--choir\nQ1|Mira|warm|Hi\nSKIP|<!-- A -->\nLANG|en'),'"Hi."');
+});
+
+test('braille and Hangul blanks in a note or a saved name are spaces',()=>{
+  const B='⠀';
+  const plan=core.readInjectedPlan(`"Four${B}sold-out${B}legs."\n<!--choir\nQ1|Vic${B}Havoc|dry,${B}teasing|Four${B}sold-out${B}legs\nNPC|Kael${B}Voss|male|middle-aged\n-->`);
+  assert.equal(plan.quotes.get(1).speaker,'Vic Havoc');assert.equal(plan.quotes.get(1).style,'dry, teasing');assert.equal(plan.npcs[0][0],'Kael Voss');
+  assert.equal(core.normalizeName(`Cab${B}Driver`),core.normalizeName('Cab Driver'));
+  assert.equal(core.normalizeName('EmpressㅤDowager'),'empress dowager');
+});
+
+test('the casting instruction asks for plain-word SKIP rows and names the blocks already skipped',()=>{
+  const prompt=core.injectionPrompt({cast:['Mira'],skipTags:['sola_hud','thought_engine','bad tag','<x>',7]});
+  assert.match(prompt,/never write <!-- or --> inside it/);
+  assert.match(prompt,/Copy words, never markup/);
+  assert.match(prompt,/Choir already skips everything inside <sola_hud>, <thought_engine>: write no SKIP rows for lines there/);
+  assert.doesNotMatch(core.injectionPrompt({cast:['Mira']}),/already skips/);
+  assert.doesNotMatch(core.injectionPrompt({cast:['Mira'],skip:false,skipTags:['sola_hud']}),/SKIP/);
+});
+
+test('Find with LLM: the survey lists what the rules leave, the answer becomes rules, and each rule is tried first',()=>{
+  const replies=[['Mira laughed. "Fine, you win."','<sola_hud>','<bond>Trust 40</bond>','</sola_hud>','<sola_choices>','1. I take her hand and lead her out.','2. I ask about the letter.','</sola_choices>',
+    '<div class="dw-lap">HP 12/20</div>','<steel:steady>"Ninety seconds," he said.</steel:steady>','Active Pressures:','<!--choir','Q1|Mira|warm|Fine, you win','-->'].join('\n')];
+  const survey=core.skipRuleSurvey(replies,'sola_hud',['Mira']);
+  // Blocks the rules already skip (and the tags inside them) are left out.
+  assert.deepEqual(survey.tags.map(tag=>tag.name),['sola_choices','.dw-lap','steel:steady']);
+  assert.match(survey.tags[0].sample,/^1\. I take her hand/);
+  assert.ok(survey.lines.includes('Active Pressures:'));assert.ok(!survey.lines.some(line=>/Fine, you win|Trust|Q1|Ninety/.test(line)));
+  const [system,user]=core.skipRulePrompt(survey);
+  assert.match(system.content,/TAG\|tag name\|why it is not story/);assert.match(user.content,/<sola_choices> ×1: 1\. I take her hand/);assert.match(user.content,/^\.dw-lap ×1: HP 12\/20$/m);
+  const rules=core.parseSkipRules('TAG|<sola_choices>|choice list for the user\n- TEXT|"Active Pressures:"|planning label\nTEXT|a, b|bad\nTAG|steel:steady|speech styling\nTAG|.dw-lap|status\nNONE\nTAG|sola_choices|again');
+  assert.deepEqual(rules.map(rule=>rule.rule),['sola_choices','ActivePressures:','steel:steady','.dw-lap']);
+  assert.equal(rules[0].reason,'choice list for the user');
+  const effect=rule=>core.skipRuleEffect(replies,'sola_hud',rule,['Mira']);
+  assert.deepEqual(effect('sola_choices'),{removed:['1. I take her hand and lead her out.','2. I ask about the letter.'],story:[]});
+  assert.deepEqual(effect('ActivePressures:').removed,['Active Pressures:']);
+  assert.deepEqual(effect('.dw-lap').removed,['HP 12/20']);
+  // A rule that would cut dialogue is reported, so it is never ticked by default.
+  assert.deepEqual(effect('steel:steady').story,['"Ninety seconds," he said.']);
+  assert.deepEqual(effect('nothing_here').removed,[]);
+});

@@ -1931,3 +1931,27 @@ test('finished replies are kept briefly so a page that missed one can ask for it
   h.send('resend',{ids:['plan-1']},'spy','user-a','session-b');
   assert.equal(h.sent.find(item=>item.message.id==='spy').message.result.resent,0);
 });
+
+test('Find with LLM asks the Planner connection once and returns only well-formed rules',async()=>{
+  const requests=[];
+  let h=await harness(async input=>{requests.push(input);return {content:'TAG|sola_choices|choice list\nTEXT|Active Pressures:|label\nTAG|bad tag|x'};});
+  h.send('skipRules',{tags:[{name:'sola_choices',count:2,sample:'1. I take her hand'},{name:'x'.repeat(200),count:'many',sample:7}],lines:['Active Pressures:',42],connectionId:'llm-a'});
+  const result=(await h.result()).message;
+  assert.equal(result.error,undefined);
+  assert.deepEqual(Array.from(result.result.rules,rule=>rule.rule),['sola_choices','ActivePressures:']);
+  assert.equal(requests.length,1);assert.equal(requests[0].connection_id,'llm-a');assert.equal(requests[0].parameters.temperature,0);
+  assert.match(requests[0].messages[1].content,/<sola_choices> ×2: 1\. I take her hand/);
+  assert.match(requests[0].messages[1].content,new RegExp(`<${'x'.repeat(80)}> ×1: 7`));
+  assert.match(requests[0].messages[1].content,/^Active Pressures:$/m);assert.match(requests[0].messages[1].content,/^42$/m);
+  h=await harness(async()=>{throw Error('Connection refused');});h.send('skipRules',{tags:[],lines:['x']});
+  assert.match((await h.result()).message.error,/Connection refused/);
+});
+
+test('the casting instruction names the tag rules already skipped, so the model writes no SKIP rows for them',async()=>{
+  const files=new Map(),userStorage={getJson:async(path,{fallback})=>files.has(path)?structuredClone(files.get(path)):fallback,setJson:async(path,value)=>{files.set(path,structuredClone(value));}};
+  let interceptor;const h=await harness(null,null,null,null,null,null,{},{registerInterceptor:handler=>{interceptor=handler;},registerMacro:()=>{},userStorage});
+  h.send('injectContext',{chatId:'chat-s',delivery:'auto',cast:['Mira'],skipTags:['sola_hud','bad tag',7]});await h.result();
+  assert.deepEqual(files.get('inject/chat-s.json').skipTags,['sola_hud']);
+  const prompt=(await interceptor([{role:'user',content:'Hi'}],{chatId:'chat-s',userId:'user-a',generationType:'normal'})).messages.at(-1).content;
+  assert.match(prompt,/Choir already skips everything inside <sola_hud>: write no SKIP rows/);
+});
