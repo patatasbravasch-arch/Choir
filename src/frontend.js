@@ -409,7 +409,9 @@ export async function setup(ctx) {
       <small>Tags, classes, IDs or text markers, separated by commas or spaces.</small>
       <div class="et-more"><button type="button" class="et-more-toggle" aria-expanded="false">Examples</button><small hidden>&lt;summary&gt;, .status-panel or #phone-panel skip that block and everything inside it. Any other text, such as [POV], a word in CAPITALS like GABI_MONITOR_START or {"mode":"scene-monitor", skips every line that contains it.</small></div>
       <div class="et-row"><button type="button" data-et="findSkipRules" class="et-btn-subtle">Find with LLM</button></div>
-      <small>Asks the Planner LLM what in your last 6 replies is not story. One call; you choose which rules to add.</small>
+      <small>Asks the Planner LLM what is not story in your last 6 replies and in the tags this chat's preset mentions (read when a reply is generated). One call; you choose which rules to add.</small>
+      <label class="et-check"><input data-et="autoSkipRules" type="checkbox" aria-describedby="choir-auto-skip-hint"> Check each new preset automatically</label>
+      <small id="choir-auto-skip-hint">Off by default. When a chat's preset or card brings tags not checked before, the Planner LLM looks at them once, while the next reply is written. Rules that remove no story are added for you; any others wait here.</small>
       <p data-et="skipRuleStatus" role="status" class="et-hint et-skip-status"></p>
       <fieldset data-et="skipSuggestions" class="et-skip-suggestions" hidden><legend>Suggested skip rules</legend><div data-et="skipSuggestionList"></div><div class="et-row"><button type="button" data-et="addSkipRules" class="et-btn-subtle">Add selected rules</button></div></fieldset>
       <label class="et-check"><input data-et="skipMeta" type="checkbox" checked> Skip non-story blocks</label>
@@ -774,6 +776,8 @@ export async function setup(ctx) {
   unsubs.push(()=>{ttsRequestLog.length=0;});
   let activeCharacterCard=null,activePersonaName='',activeCardKey='';
   const autoReplyQueue=new Map(),seenAutoGenerations=new Set();let autoReplyTimer=null,autoReplyActive=null;
+  // Find with LLM (see findSkipRules); the backend message handler and the auto-reply queue read these too.
+  let skipRuleSearch=null,skipRuleAuto=false,autoSkipWait=null;const autoSkipTried=new Set();
   let voices=[...GEMINI_VOICES], nativeConnections=[], nativeProviders=[], castRows=[], npcRows=[], voiceIdEditorCount=0;
   const voiceCatalogues=new Map();let voiceCatalogueRevision=0;
   let controller=null, currentAudio=null, finishAudio=null, objectUrl=null;
@@ -782,7 +786,7 @@ export async function setup(ctx) {
   let chatLoading=false,refusedWhileLoading=false;
   const defaults = () => ({planner:'',connection:'',decisionConnection:'',styleParam:'',defaultAccent:'',apiBase:'/api/v1',chunk:1800,batchSpeech:false,concurrency:1,plannerTokens:8192,
     prefetch:1,normalizeLoudness:true,skipMeta:true,allowLlmFallback:false,injectPlan:'off',sectionButtons:false,paranoidMode:false,connectionMode:'several',enableMixer:false,singleVoices:{},
-    extraVoices:'',ignoredTags:'',useStyle:true,auto:false,autoPlan:false,showAutoPlanAction:false,muteNarrator:false,enableSfx:true,enableAmbience:true,enableMusic:false,loopMusic:false,freesoundApiKey:'',npcPolicy:{mode:'llm',route:'',voice:'',voices:[]},fishVoiceSource:'community',plannerMode:'llm',useFastClassifier:false,useJev:false,jevApiKey:'',jevEndpoint:'https://api.typesafe.ai/v1',planBatchChars:3600,planBatchUnits:24,retention:'forever',readAlong:'off',followNarration:false,actingIntensity:0,casts:{},fixed:[
+    extraVoices:'',ignoredTags:'',autoSkipRules:false,useStyle:true,auto:false,autoPlan:false,showAutoPlanAction:false,muteNarrator:false,enableSfx:true,enableAmbience:true,enableMusic:false,loopMusic:false,freesoundApiKey:'',npcPolicy:{mode:'llm',route:'',voice:'',voices:[]},fishVoiceSource:'community',plannerMode:'llm',useFastClassifier:false,useJev:false,jevApiKey:'',jevEndpoint:'https://api.typesafe.ai/v1',planBatchChars:3600,planBatchUnits:24,retention:'forever',readAlong:'off',followNarration:false,actingIntensity:0,casts:{},fixed:[
       {speaker:'Narrator',voice:'Charon',style:'Clear, measured narration'},
       {speaker:'Persona',voice:'',style:''},
       {speaker:'Character',voice:'',style:''} ]});
@@ -1518,7 +1522,7 @@ export async function setup(ctx) {
   const settingsKey = id => `chat:${id}`;
   const GLOBAL_SETTINGS_KEY='settings:global';
   const CAPTURED_DEFAULTS_KEY='settings:captured-defaults';
-  const preferenceFields=['planner','decisionConnection','connection','connectionMode','enableMixer','styleParam','defaultAccent','apiBase','chunk','batchSpeech','plannerTokens','retention','concurrency','prefetch','normalizeLoudness','skipMeta','allowLlmFallback','injectPlan','sectionButtons','paranoidMode','extraVoices','extraVoiceRoutes','useStyle','auto','autoPlan','showAutoPlanAction','ignoredTags','fishVoiceSource','plannerMode','useFastClassifier','useJev','jevEndpoint','enableSfx','enableAmbience','enableMusic','loopMusic','freesoundApiKey','readAlong','followNarration','actingIntensity'];
+  const preferenceFields=['planner','decisionConnection','connection','connectionMode','enableMixer','styleParam','defaultAccent','apiBase','chunk','batchSpeech','plannerTokens','retention','concurrency','prefetch','normalizeLoudness','skipMeta','allowLlmFallback','injectPlan','sectionButtons','paranoidMode','extraVoices','extraVoiceRoutes','useStyle','auto','autoPlan','showAutoPlanAction','ignoredTags','autoSkipRules','fishVoiceSource','plannerMode','useFastClassifier','useJev','jevEndpoint','enableSfx','enableAmbience','enableMusic','loopMusic','freesoundApiKey','readAlong','followNarration','actingIntensity'];
   const defaultVoiceFields=['voice','route','gender','style','accent','deliveryMode','excluded'];
   let capturedDefaults=null,defaultOperation=false,defaultsRevision=0;
   let closeDefaultEditor;
@@ -2049,6 +2053,7 @@ export async function setup(ctx) {
   unsubs.push(()=>{clearInterval(livenessTimer);livenessTimer=null;liveness.clear();});
   unsubs.push(ctx.onBackendMessage(message=>{
     if(message?.namespace !== 'choir')return;
+    if(message.event==='skipDigest'){autoFindSkipRules(message.chatId,typeof message.key==='string'?message.key:'');return;}
     if(message.call){if(preparationCalls)preparationCalls.push(message.call);if(config?.paranoidMode){plannerCallLog.push(message.call);if(plannerCallLog.length>50)plannerCallLog.shift();if($('ttsInspectorView').value==='calls')renderTtsInspector();else $('ttsInspectorView').options[2].textContent=`All calls (${plannerCallLog.length+ttsRequestLog.length})`;}return;}
     if(message.progress){pending.get(message.id)?.progress(message.progress);return;}
     pending.get(message.id)?.(message.error?new Error(message.error):null,message.result);
@@ -2761,7 +2766,7 @@ export async function setup(ctx) {
       styleParam:$('styleParam').value,defaultAccent:$('defaultAccent').value.trim().slice(0,300),apiBase:$('apiBase').value.trim(),chunk:Number($('chunk').value),
       plannerTokens:Number($('plannerTokens').value),retention:$('retention').value,batchSpeech:$('batchSpeech').checked,concurrency:Number($('concurrency').value),
       prefetch:Number($('prefetch').value),normalizeLoudness:$('normalizeLoudness').checked,skipMeta:$('skipMeta').checked,allowLlmFallback:$('allowLlmFallback').checked,injectPlan:$('injectPlan').value,sectionButtons:$('sectionButtons').checked,enableMixer:Boolean($('enableMixer')?.checked),
-      extraVoices:$('extraVoices').value,ignoredTags:$('ignoredTags').value,useStyle:$('useStyle').checked,auto:$('auto').checked,muteNarrator:Boolean(config.muteNarrator),enableSfx:$('enableSfx')?Boolean($('enableSfx').checked):(config.enableSfx!==false),enableAmbience:$('enableAmbience').checked,enableMusic:$('enableMusic').checked,loopMusic:$('loopMusic').checked,readAlong:$('readAlong').value,followNarration:$('followNarration').checked,actingIntensity:normalizeActingIntensity($('actingIntensity').value),freesoundApiKey:$('freesoundApiKey')?$('freesoundApiKey').value.trim():(config.freesoundApiKey||''),fishVoiceSource:$('fishVoiceSource').value,plannerMode:$('plannerMode')?$('plannerMode').value:resolvePlannerMode(config),useFastClassifier:$('plannerMode')?$('plannerMode').value==='heuristic':Boolean(config.useFastClassifier),useJev:$('plannerMode')?$('plannerMode').value==='jev':Boolean(config.useJev),jevApiKey:$('jevKey')?$('jevKey').value.trim():(config.jevApiKey||''),jevEndpoint:$('jevEndpoint')?$('jevEndpoint').value.trim():(config.jevEndpoint||'')},activeCharacterCard || {});
+      extraVoices:$('extraVoices').value,ignoredTags:$('ignoredTags').value,autoSkipRules:$('autoSkipRules').checked,useStyle:$('useStyle').checked,auto:$('auto').checked,muteNarrator:Boolean(config.muteNarrator),enableSfx:$('enableSfx')?Boolean($('enableSfx').checked):(config.enableSfx!==false),enableAmbience:$('enableAmbience').checked,enableMusic:$('enableMusic').checked,loopMusic:$('loopMusic').checked,readAlong:$('readAlong').value,followNarration:$('followNarration').checked,actingIntensity:normalizeActingIntensity($('actingIntensity').value),freesoundApiKey:$('freesoundApiKey')?$('freesoundApiKey').value.trim():(config.freesoundApiKey||''),fishVoiceSource:$('fishVoiceSource').value,plannerMode:$('plannerMode')?$('plannerMode').value:resolvePlannerMode(config),useFastClassifier:$('plannerMode')?$('plannerMode').value==='heuristic':Boolean(config.useFastClassifier),useJev:$('plannerMode')?$('plannerMode').value==='jev':Boolean(config.useJev),jevApiKey:$('jevKey')?$('jevKey').value.trim():(config.jevApiKey||''),jevEndpoint:$('jevEndpoint')?$('jevEndpoint').value.trim():(config.jevEndpoint||'')},activeCharacterCard || {});
   }
   function casting(c=config) {
     const routeActor=actor=>c.connectionMode==='one'?{...actor,route:scope(c),voice:singleVoice(actor,c)}:actor;
@@ -2901,7 +2906,7 @@ export async function setup(ctx) {
     // chat loaded without one must not erase the key the user entered.
     if($('jevKey') && config.jevApiKey)$('jevKey').value=config.jevApiKey;
     if($('jevEndpoint'))$('jevEndpoint').value=config.jevEndpoint||'';
-    for(const name of ['allowLlmFallback','normalizeLoudness','skipMeta','sectionButtons'])$(name).checked=Boolean(config[name]);
+    for(const name of ['allowLlmFallback','normalizeLoudness','skipMeta','sectionButtons','autoSkipRules'])$(name).checked=Boolean(config[name]);
     $('injectPlan').value=injectDelivery(config);
     $('prefetch').value=config.prefetch;
     $('batchSpeech').checked=Boolean(config.batchSpeech);syncVoiceControls();
@@ -2915,7 +2920,7 @@ export async function setup(ctx) {
     if(!value)void refreshMessageDownloads();
     if(!value){scheduleAutoReplies();clearReadAlong();}
     for (const name of ['save','latest','load','testPlanner','add','reset','connection','connectionMode','apply'])if($(name))$(name).disabled=value;
-    for (const name of ['planner','plannerMode','decisionConnection','fishVoiceSource','jevKey','jevEndpoint','styleParam','defaultAccent','apiBase','chunk','plannerTokens','extraVoices','useStyle','useFastClassifier','planJson','retention','allowLlmFallback','prefetch','normalizeLoudness','skipMeta','sectionButtons','enableSfx','enableAmbience','enableMusic','loopMusic','freesoundApiKey','testTts','importCast'])if($(name))$(name).disabled=value;
+    for (const name of ['planner','plannerMode','decisionConnection','fishVoiceSource','jevKey','jevEndpoint','styleParam','defaultAccent','apiBase','chunk','plannerTokens','extraVoices','useStyle','useFastClassifier','planJson','retention','allowLlmFallback','prefetch','normalizeLoudness','skipMeta','autoSkipRules','sectionButtons','enableSfx','enableAmbience','enableMusic','loopMusic','freesoundApiKey','testTts','importCast'])if($(name))$(name).disabled=value;
     updateTransport();
     $('batchSpeech').disabled=value;if($('concurrency'))$('concurrency').disabled=value;
     for(const node of [...root.querySelectorAll('.et-cast-row input,.et-cast-row select,.et-cast-row button'),...$('npcPolicyRoot').querySelectorAll('input,select')])node.disabled=value;
@@ -4981,62 +4986,109 @@ export async function setup(ctx) {
     await prepare(latest.id,false,undefined,Boolean(alreadyPlanned));
   }
   $('latest').onclick=()=>run(planLatest);
-  // Find with LLM (Custom skip rules): the Planner suggests rules from the latest replies. Each one is
-  // tried on those replies first: a rule that removes nothing is dropped, and one that would also
-  // remove lines reading like story starts unticked. Nothing is added until the user chooses.
-  let skipRuleSearch=null;
+  // Find with LLM (Custom skip rules): the Planner suggests rules from the latest replies and from the
+  // tags this chat's instructions mention (its preset, read by the backend's interceptor). Each rule
+  // is tried on those replies first: one that removes nothing is dropped unless the instructions
+  // mention its tag, and one that would also remove lines reading like story starts unticked. A click
+  // adds nothing until the user chooses; an automatic check adds the ticked rules itself.
   // A live region is announced reliably only while it stays in the page: an empty one is kept, not hidden.
   const showSkipRuleStatus=(text,error=false)=>{const note=$('skipRuleStatus');note.textContent=text;note.classList.toggle('et-error',error);};
-  function hideSkipRules(){skipRuleSearch?.abort();skipRuleSearch=null;$('findSkipRules').disabled=false;$('skipSuggestions').hidden=true;$('skipSuggestionList').replaceChildren();showSkipRuleStatus('');}
+  function hideSkipRules(){skipRuleSearch?.abort();skipRuleSearch=null;skipRuleAuto=false;$('findSkipRules').disabled=false;$('skipSuggestions').hidden=true;$('skipSuggestionList').replaceChildren();showSkipRuleStatus('');}
   const quoted=lines=>`“${Array.from(lines[0]).slice(0,90).join('')}${Array.from(lines[0]).length>90?'…':''}”`;
-  $('findSkipRules').onclick=async()=>{
-    hideSkipRules();
-    const search=skipRuleSearch=new AbortController(),targetChat=chatId,button=$('findSkipRules');
+  // Rules added as if typed, so they save and the next reading uses them. Rules already there are left out.
+  function addSkipRuleNames(chosen){
+    const field=$('ignoredTags'),have=new Set(field.value.split(/[\s,;]+/).filter(Boolean).map(rule=>rule.toLowerCase()));
+    const fresh=[...new Set(chosen)].filter(rule=>!have.has(rule.toLowerCase()));
+    if(!fresh.length)return fresh;
+    field.value=[field.value.trim().replace(/,\s*$/,''),...fresh].filter(Boolean).join(', ');
+    field.dispatchEvent(new document.defaultView.Event('input',{bubbles:true}));field.dispatchEvent(new document.defaultView.Event('change',{bubbles:true}));
+    return fresh;
+  }
+  // Changing the rules stops a reading in progress, so rules found automatically wait until Choir is idle.
+  function addAutoSkipRules(chosen,done){
+    const rules=[...(autoSkipWait?.rules || []),...chosen];clearTimeout(autoSkipWait?.timer);autoSkipWait=null;
+    const attempt=()=>{
+      if(disposed){autoSkipWait=null;return;}
+      if(busy || controller || currentAudio){autoSkipWait={rules,timer:setTimeout(attempt,500)};return;}
+      autoSkipWait=null;done(addSkipRuleNames(rules));
+    };
+    attempt();
+  }
+  unsubs.push(()=>clearTimeout(autoSkipWait?.timer));
+  // Each suggestion says what it removes from the latest replies, or that no reply shows its tag yet.
+  function renderSkipSuggestions(found,count,ticked){
+    $('skipSuggestionList').replaceChildren(...found.map(entry=>{
+      const {rule,reason,effect}=entry;
+      const label=document.createElement('label'),box=document.createElement('input'),text=document.createElement('span'),name=document.createElement('code'),removes=document.createElement('small');
+      label.className='et-check et-skip-rule';box.type='checkbox';box.value=rule;box.checked=ticked(entry);
+      const latest=count>1?`the last ${count} replies`:count?'the last reply':'any reply';
+      name.textContent=rule;removes.textContent=effect.removed.length?`Removes ${effect.removed.length} line${effect.removed.length===1?'':'s'} from ${latest}, e.g. ${quoted(effect.removed)}.`
+        :`Not in ${latest} yet; this chat's preset mentions it.`;
+      text.append(name,reason?` ${reason}`:'',' ',removes);
+      if(effect.story.length){const warning=document.createElement('small');warning.className='et-error';warning.textContent=` Also removes ${effect.story.length} line${effect.story.length===1?'':'s'} that read${effect.story.length===1?'s':''} like story, e.g. ${quoted(effect.story)}.`;text.append(warning);}
+      label.append(box,text);return label;
+    }));
+    $('skipSuggestions').hidden=false;
+  }
+  $('findSkipRules').onclick=()=>findSkipRules();
+  // auto: the key of the preset digest the backend offered (autoFindSkipRules), or null for a click.
+  async function findSkipRules(auto=null){
+    const targetChat=chatId,button=$('findSkipRules');
     const replies=disposed || !targetChat?[]:ctx.messages.getRecent(200).filter(v=>!v.is_user && !v.extra?.is_system).slice(-6).map(v=>ctx.messages.getContent(v.id) ?? v.content).filter(Boolean);
-    if(!replies.length){showSkipRuleStatus('Open a chat with an assistant reply first.');return;}
-    const names=castNames(),survey=skipRuleSurvey(replies,$('ignoredTags').value,names);
-    if(!survey.tags.length && !survey.lines.length){showSkipRuleStatus(`Nothing to ask: the last ${replies.length} replies hold only story.`);return;}
-    button.disabled=true;showSkipRuleStatus('Asking the Planner LLM what is not story…');
+    hideSkipRules();
+    if(!replies.length && !auto){showSkipRuleStatus('Open a chat with an assistant reply first.');return;}
+    const search=skipRuleSearch=new AbortController();skipRuleAuto=Boolean(auto);
+    const names=castNames(),rules=$('ignoredTags').value,survey=skipRuleSurvey(replies,rules,names);
+    button.disabled=true;showSkipRuleStatus(auto?'Checking the new preset for skip rules…':'Asking the Planner LLM what is not story…');
     try{
-      const result=await rpc('skipRules',{...survey,connectionId:config?.planner || ''},search.signal,95000);
+      const result=await rpc('skipRules',{...survey,chatId:targetChat,ignoredTags:rules,connectionId:config?.planner || '',...(auto?{auto:true}:{})},search.signal,95000);
       if(search!==skipRuleSearch || disposed || targetChat!==chatId)return;
+      // Checked already: on another device, or by a click since the preset changed.
+      if(result?.checked){showSkipRuleStatus('');return;}
+      if(result?.nothing){showSkipRuleStatus(auto?'':`Nothing to ask: the last ${replies.length} replies hold only story.`);return;}
       // Tried against the rules as they are now: the field may have been edited while waiting.
       const current=$('ignoredTags').value;
-      const found=(result?.rules || []).map(entry=>({...entry,effect:skipRuleEffect(replies,current,entry.rule,names)})).filter(entry=>entry.effect.removed.length);
-      if(!found.length){showSkipRuleStatus('The Planner LLM found nothing more to skip.');return;}
-      $('skipSuggestionList').replaceChildren(...found.map(({rule,reason,effect})=>{
-        const label=document.createElement('label'),box=document.createElement('input'),text=document.createElement('span'),name=document.createElement('code'),removes=document.createElement('small');
-        label.className='et-check et-skip-rule';box.type='checkbox';box.value=rule;box.checked=!effect.story.length;
-        name.textContent=rule;removes.textContent=`Removes ${effect.removed.length} line${effect.removed.length===1?'':'s'} from the last ${replies.length} replies, e.g. ${quoted(effect.removed)}.`;
-        text.append(name,reason?` ${reason}`:'',' ',removes);
-        if(effect.story.length){const warning=document.createElement('small');warning.className='et-error';warning.textContent=` Also removes ${effect.story.length} line${effect.story.length===1?'':'s'} that read${effect.story.length===1?'s':''} like story, e.g. ${quoted(effect.story)}.`;text.append(warning);}
-        label.append(box,text);return label;
-      }));
-      $('skipSuggestions').hidden=false;
-      showSkipRuleStatus(`${found.length} suggestion${found.length===1?'':'s'}. Tick the rules to add, then choose Add selected rules.`);
+      const found=(result?.rules || []).map(entry=>({...entry,effect:skipRuleEffect(replies,current,entry.rule,names)})).filter(entry=>entry.effect.removed.length || entry.inPreset===true);
+      // Ticked unless it would also cut lines that read like story. A speech styling tag
+      // (<steel:steady>) that no reply shows yet cannot be tried, so it is never ticked.
+      const ticked=({rule,effect})=>!effect.story.length && (effect.removed.length>0 || !/^[a-z][\w-]*:[\w-]+$/i.test(rule));
+      if(!found.length){showSkipRuleStatus(auto?'Checked the new preset: nothing more to skip.':'The Planner LLM found nothing more to skip.');return;}
+      const added=auto?found.filter(ticked):[],review=found.filter(entry=>!added.includes(entry));
+      if(review.length)renderSkipSuggestions(review,replies.length,ticked);
+      if(!auto){showSkipRuleStatus(`${found.length} suggestion${found.length===1?'':'s'}. Tick the rules to add, then choose Add selected rules.`);return;}
+      const more=review.length?` ${review.length} more need${review.length===1?'s':''} a look below.`:'';
+      if(!added.length){showSkipRuleStatus(`Checked the new preset.${more}`);return;}
+      addAutoSkipRules(added.map(entry=>entry.rule),fresh=>showSkipRuleStatus(fresh.length?`Added ${fresh.length} skip rule${fresh.length===1?'':'s'} from the new preset: ${fresh.join(', ')}.${more}`:`Checked the new preset: nothing more to skip.${more}`));
+      if(autoSkipWait)showSkipRuleStatus(`Found ${added.length} skip rule${added.length===1?'':'s'} in the new preset. Choir adds ${added.length===1?'it':'them'} when the current reading ends.${more}`);
     }catch(error){
       if(search!==skipRuleSearch || disposed)return;
-      showSkipRuleStatus(`Could not find skip rules: ${error.message}`,true);
+      showSkipRuleStatus(`${auto?'Could not check the new preset':'Could not find skip rules'}: ${error.message}`,true);
     }finally{
       if(search===skipRuleSearch){
-        // The button lost focus while disabled: move it to the first suggestion, or back to the button.
-        const active=document.activeElement,lost=!active || active===document.body || active===button;
-        skipRuleSearch=null;button.disabled=false;
+        // After a click, focus the disabled button lost moves to the first suggestion, or back to the
+        // button. An automatic check never moves focus.
+        const active=document.activeElement,lost=!auto && (!active || active===document.body || active===button);
+        skipRuleSearch=null;skipRuleAuto=false;button.disabled=false;
         if(lost)($('skipSuggestions').hidden?button:$('skipSuggestionList').querySelector('input') || button).focus();
       }
+      // Cancelled by a switch of chat: the next reply in that chat offers the preset again.
+      if(auto && search.signal.aborted)autoSkipTried.delete(auto);
     }
-  };
+  }
   $('addSkipRules').onclick=()=>{
     const chosen=[...$('skipSuggestionList').querySelectorAll('input[type="checkbox"]:checked')].map(box=>box.value);
     if(!chosen.length){showSkipRuleStatus('Tick at least one rule to add.');return;}
-    const field=$('ignoredTags');
-    field.value=[field.value.trim().replace(/,\s*$/,''),...chosen].filter(Boolean).join(', ');
-    // The same events as typing, so the rules save and the next reading uses them.
-    field.dispatchEvent(new document.defaultView.Event('input',{bubbles:true}));field.dispatchEvent(new document.defaultView.Event('change',{bubbles:true}));
+    const fresh=addSkipRuleNames(chosen);
     $('skipSuggestions').hidden=true;$('skipSuggestionList').replaceChildren();
-    showSkipRuleStatus(`Added ${chosen.length} rule${chosen.length===1?'':'s'}. Preview text to read shows what remains.`);
-    field.focus();
+    showSkipRuleStatus(fresh.length?`Added ${fresh.length} rule${fresh.length===1?'':'s'}. Preview text to read shows what remains.`:'Those rules are already in the list.');
+    $('ignoredTags').focus();
   };
+  // "Check each new preset automatically": at the start of a reply the backend offers each set of
+  // preset tags the Planner has not checked. Off, busy, or with suggestions open, nothing runs.
+  function autoFindSkipRules(target,key){
+    if(disposed || !config?.autoSkipRules || !key || target!==chatId || autoSkipTried.has(key) || skipRuleSearch || !$('skipSuggestions').hidden)return;
+    autoSkipTried.add(key);void findSkipRules(key);
+  }
   $('previewReading').onclick=()=>{
     const latest=latestReply(),preview=$('readingPreview');
     preview.textContent=latest?transcriptFromMessage(ctx.messages.getContent(latest.id),$('ignoredTags').value) || 'No readable story text remains.':'Open a chat with an assistant reply to preview reading.';
@@ -5106,6 +5158,12 @@ export async function setup(ctx) {
     if(busy || controller || currentAudio){scheduleAutoReplies();return;}
     const reply=autoReplyQueue.values().next().value;
     if(reply.chatId!==chatId){autoReplyQueue.delete(reply.messageId);scheduleAutoReplies();return;}
+    // A new preset is being checked for skip rules: the reply waits, so it is read without the
+    // preset's trackers, and adding the rules does not stop its reading halfway.
+    if(skipRuleAuto && skipRuleSearch || autoSkipWait){
+      if(!reply.waitedForSkipRules){reply.waitedForSkipRules=true;status('Checking the new preset for skip rules before reading…');}
+      scheduleAutoReplies();return;
+    }
     const message=ctx.messages.getRecent(200).find(item=>item.id===reply.messageId),content=ctx.messages.getContent(reply.messageId);
     if(message?.is_user || message?.extra?.is_system){autoReplyQueue.delete(reply.messageId);scheduleAutoReplies();return;}
     // Completion metadata can arrive before the host reconciles its message store.

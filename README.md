@@ -22,7 +22,7 @@ Choir works out who says each line of a reply, gives every speaker their own voi
 - **Sound.** Sound effects and looping ambience from Freesound, and royalty-free instrumental background music from incompetech.
 - **A floating mixer.** Play, pause, skip, seek, per-character volume and speed, and quick switches for automatic planning and playback.
 - **Read-along.** Highlights the passage or word being spoken and can scroll the chat to follow it.
-- **Skip what isn't story.** Trackers, status panels and reasoning are left out automatically; add your own tags, classes, IDs or text markers such as `[POV]`, or let **Find with LLM** suggest them from your latest replies.
+- **Skip what isn't story.** Trackers, status panels and reasoning are left out automatically; add your own tags, classes, IDs or text markers such as `[POV]`, or let **Find with LLM** suggest them from your latest replies and your preset.
 - **Downloads.** Save a played message as one WAV, or a whole chat as a ZIP.
 - **Companion bridge.** `window.__CHOIR_API__` lets reading interfaces such as Cue plan and play paragraphs.
 - **Fix a speaker in one click** (`script` branch). In the speech plan, each block's speaker is a dropdown of the cast; changing it re-voices only that block.
@@ -84,7 +84,7 @@ Planning a new reply with the Standard LLM planner usually makes three calls to 
 
 Other calls happen once, not per reply:
 - **Card analysis**, for a card that describes several characters.
-- **Find with LLM**, only when you click it under **Skip tags and blocks**: one planner call that suggests skip rules from your last 6 replies.
+- **Find with LLM**, when you click it under **Skip tags and blocks**, or once per new preset with **Check each new preset automatically** (off by default): one planner call that suggests skip rules from your last 6 replies and the tags your preset mentions.
 - **Voice choice**, for each new character on automatic Fish community voices. This is a Decision question, or a planner call when there is no Decision connection.
 
 With a Decision connection, Choir also asks which catalogue voice suits a new character, and which sound file or music track fits the moment. Each question gives up after a few seconds; without a Decision connection, the best-ranked choice is used.

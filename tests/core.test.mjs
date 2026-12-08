@@ -1593,6 +1593,36 @@ test('the casting instruction asks for plain-word SKIP rows and names the blocks
   assert.doesNotMatch(core.injectionPrompt({cast:['Mira'],skip:false,skipTags:['sola_hud']}),/SKIP/);
 });
 
+test('Find with LLM reads the instructions: each tag with the text around it, speech styling once per name, one key per set of tags',()=>{
+  const messages=[
+    {role:'system',content:'Write the story. End every reply with <sola_hud>Day, time, mood</sola_hud> as a status panel.\nWrap speech as <steel:steady>"words"</steel:steady> or <steel:warm>.'},
+    {role:'user',content:'<user_only>never read</user_only>'},
+    {role:'system',content:[{type:'text',text:'Close with <div class="choices-panel">1. option</div> and keep <br> lines. <sola_hud> again.'}]},
+    {role:'assistant',content:'<old_reply_tag>x</old_reply_tag>'}];
+  const digest=core.presetSkipDigest(messages);
+  // Only system messages count: the chat history is what the replies survey reads.
+  assert.deepEqual(digest.names,['sola_hud','steel:*','.choices-panel']);
+  assert.ok(digest.segments.some(segment=>/status panel/.test(segment.text) && segment.names.includes('sola_hud')));
+  // The same tags in another order (or another macro roll) give the same key; a new tag gives a new one.
+  assert.equal(core.presetSkipDigest([...messages].reverse()).key,digest.key);
+  assert.notEqual(core.presetSkipDigest([...messages,{role:'system',content:'Track mood in <monitor>.'}]).key,digest.key);
+  assert.equal(core.presetSkipDigest([{role:'user',content:'<a_tag>'}]),null);
+  // Many tags share one budget: each excerpt gets shorter, and the whole stays bounded.
+  const many=core.presetSkipDigest([{role:'system',content:Array.from({length:300},(_,index)=>`Rule ${index}: write <tag_${index}> blocks. ${'x'.repeat(300)}`).join('\n')}]);
+  assert.equal(many.names.length,200);
+  assert.ok(many.segments.reduce((sum,segment)=>sum+segment.text.length,0)<=24000);
+  // The Planner gets the digest without the tags the rules already skip, and without excerpts left with no tag.
+  assert.deepEqual(core.presetDigestFor({names:['a','b'],segments:[{text:'A',names:['a']},{text:'B',names:['b']},{text:'AB',names:['a','b']}]},'a, payload'),{names:['b'],segments:['B','AB']});
+  assert.deepEqual(core.presetDigestFor(null,'a'),{names:[],segments:[]});
+  const [system,user]=core.skipRulePrompt({tags:[],lines:[]},core.presetDigestFor(digest,'sola_hud'));
+  assert.match(system.content,/a tag the instructions ask the model to write as a tracker, panel, menu or note is not story even when no reply shows it yet/);
+  assert.match(user.content,/^Tags the instructions mention: <steel:…>, \.choices-panel$/m);
+  assert.match(user.content,/Instruction excerpts \(… marks a cut\):\n.*choices-panel/);
+  assert.doesNotMatch(core.skipRulePrompt({tags:[],lines:['x']})[1].content,/Instruction excerpts/);
+  // A preset can ask for more trackers than one reply shows: up to 30 rules.
+  assert.equal(core.parseSkipRules(Array.from({length:40},(_,index)=>`TAG|tag_${index}|tracker`).join('\n')).length,30);
+});
+
 test('Find with LLM: the survey lists what the rules leave, the answer becomes rules, and each rule is tried first',()=>{
   const replies=[['Mira laughed. "Fine, you win."','<sola_hud>','<bond>Trust 40</bond>','</sola_hud>','<sola_choices>','1. I take her hand and lead her out.','2. I ask about the letter.','</sola_choices>',
     '<div class="dw-lap">HP 12/20</div>','<steel:steady>"Ninety seconds," he said.</steel:steady>','Active Pressures:','<!--choir','Q1|Mira|warm|Fine, you win','-->'].join('\n')];

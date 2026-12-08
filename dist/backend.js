@@ -1795,17 +1795,21 @@ function skipRuleSurvey(replies, ignoredTags='', names=[]) {
 const SKIP_RULE_SYSTEM = `You set up an audiobook reader for AI roleplay replies. It reads only the STORY: narration, dialogue, and the thoughts, texts or letters of characters inside the scene. Everything else should be skipped: trackers, status panels, HUDs, stat blocks, scene headers, menus and choice lists for the user, check-ins, monitors, planning or continuity notes, notes to the reader.
 
 You get the tags found in recent replies, each with how often it appeared and a sample of its text, and the lines the reader still reads that may not be story.
+You may also get the tags the roleplay model's instructions (its preset, card and lorebook) mention, with excerpts around them. They say what a tag is for: a tag the instructions ask the model to write as a tracker, panel, menu or note is not story even when no reply shows it yet. Most tags in instructions only organize the instructions and never reach a reply: leave those out. Tags for speech styling or narration are story.
 Answer one rule per line, nothing else:
 TAG|tag name|why it is not story
 TEXT|marker|why it is not story
-A TAG rule skips every block in that tag, or with that .class or #id. Name a tag only when its sample is not story; tags that wrap dialogue or narration, such as speech styling, are story.
+A TAG rule skips every block in that tag, or with that .class or #id. Name a tag only when its sample, or what the instructions say about it, shows it is not story; tags that wrap dialogue or narration, such as speech styling, are story.
 A TEXT rule skips every line containing the marker. Use a fixed label that only non-story lines contain, such as "Active Pressures:" or "[POV]": at least 3 characters, no commas.
 Prefer one TAG rule over many TEXT rules for lines inside the same block. Answer NONE when everything left is story.`;
 
-function skipRulePrompt(survey) {
+function skipRulePrompt(survey, preset=null) {
   const tags=(survey?.tags || []).map(tag=>`${/^[.#]/.test(tag.name)?tag.name:`<${tag.name}>`} ×${tag.count}: ${tag.sample || '(no text)'}`).join('\n') || 'none';
   const lines=(survey?.lines || []).join('\n') || 'none';
-  return [{role:'system',content:SKIP_RULE_SYSTEM},{role:'user',content:`Tags:\n${tags}\n\nLines:\n${lines}`}];
+  // Tags the instructions mention (presetDigestFor), with the text around them.
+  const mentioned=(preset?.names || []).map(name=>/^[.#]/.test(name)?name:`<${name.replace(/:\*$/,':…')}>`).join(', ');
+  const instructions=mentioned?`\n\nTags the instructions mention: ${mentioned}\n\nInstruction excerpts (… marks a cut):\n${(preset.segments || []).join('\n…\n')}`:'';
+  return [{role:'system',content:SKIP_RULE_SYSTEM},{role:'user',content:`Tags in recent replies:\n${tags}\n\nLines:\n${lines}${instructions}`}];
 }
 
 // Rows the Planner answered. Custom skip rules split on spaces and commas, so a TEXT marker
@@ -1817,7 +1821,7 @@ function parseSkipRules(text) {
     let rule='';
     if(/^TAG$/i.test(kind)){const name=value.replace(/^<\/?|\/?>$/g,'').toLowerCase();if(/^(?:[a-z][\w:-]*|[.#][\w:-]+)$/.test(name))rule=name;}
     else if(/^TEXT$/i.test(kind)){const marker=value.replace(/^["“'‘`]+|["”'’`]+$/g,'').replace(/\s+/g,'');if([...marker].length>=3 && !/[,;]/.test(marker))rule=marker;}
-    if(rule && !rules.has(rule.toLowerCase()) && rules.size<20)rules.set(rule.toLowerCase(),{kind:kind.toUpperCase(),rule,reason:why.join(' | ').slice(0,160)});
+    if(rule && !rules.has(rule.toLowerCase()) && rules.size<30)rules.set(rule.toLowerCase(),{kind:kind.toUpperCase(),rule,reason:why.join(' | ').slice(0,160)});
   }
   return [...rules.values()];
 }
@@ -1834,6 +1838,40 @@ function skipRuleEffect(replies, ignoredTags, rule, names=[]) {
     }
   }
   return {removed,story};
+}
+
+// Find with LLM also reads the instructions the replies are written from: the system messages of
+// the prompt (preset, card, lorebook) as Choir's interceptor sees them. Each tag they mention keeps
+// the text around its first mention, so the Planner learns what a tag is for before any reply
+// shows it. Speech styling tags (<steel:steady>) count once per name, as steel:*. The excerpts
+// share one budget: instructions that name many tags get shorter ones. The key names the set of
+// tags, so the same preset gives the same key on every reply, whatever its macros print.
+const DIGEST_CHARS=24000,DIGEST_TAGS=200;
+const messageText=content=>typeof content==='string'?content:Array.isArray(content)?content.map(part=>typeof part?.text==='string'?part.text:'').join('\n'):'';
+function presetSkipDigest(messages) {
+  const text=(Array.isArray(messages)?messages:[]).filter(message=>message?.role==='system').map(message=>messageText(message.content)).join('\n\n').replace(/\r\n?/g,'\n').replace(BLANK_SPACES,' ');
+  const first=new Map();
+  for(const match of text.matchAll(/<([a-z][\w-]*)(:[\w-]+)?(?=[\s/>])(?:"[^"]*"|'[^']*'|[^'">])*>/gi)){
+    const name=match[1].toLowerCase();if(EMPTY_TAGS.has(name))continue;
+    // A plain tag counts only with a class or id, as in the replies survey.
+    const className=tagAttribute(match[0],'class').split(/\s+/)[0],idName=tagAttribute(match[0],'id');
+    const key=match[2]?name+':*':!PLAIN_TAGS.has(name)?name:/^[\w:-]+$/.test(className)?'.'+className.toLowerCase():/^[\w:-]+$/.test(idName)?'#'+idName.toLowerCase():'';
+    if(key && !first.has(key)){first.set(key,match.index);if(first.size>=DIGEST_TAGS)break;}
+  }
+  if(!first.size)return null;
+  const each=Math.max(120,Math.min(400,Math.floor(DIGEST_CHARS/first.size))),merged=[];
+  const spans=[...first].map(([name,at])=>({from:Math.max(0,at-Math.floor(each*.35)),to:Math.min(text.length,at+Math.ceil(each*.65)),names:[name]})).sort((a,b)=>a.from-b.from);
+  for(const span of spans){const last=merged.at(-1);if(last && span.from<=last.to){last.to=Math.max(last.to,span.to);last.names.push(...span.names);}else merged.push(span);}
+  const names=[...first.keys()];let hash=0x811c9dc5;
+  for(const char of [...names].sort().join('\n')){hash^=char.codePointAt(0);hash=Math.imul(hash,0x01000193)>>>0;}
+  return {key:hash.toString(36),names,segments:merged.map(span=>({text:text.slice(span.from,span.to).replace(/\s+/g,' ').trim(),names:span.names}))};
+}
+// The digest as the Planner gets it: without the tags the user's rules already skip, and without
+// excerpts left with no tag.
+function presetDigestFor(digest, ignoredTags='') {
+  const ignored=new Set(ignoredTagNames(ignoredTags));
+  const names=(Array.isArray(digest?.names)?digest.names:[]).filter(name=>typeof name==='string' && !ignored.has(name)),kept=new Set(names);
+  return {names,segments:(Array.isArray(digest?.segments)?digest.segments:[]).filter(segment=>Array.isArray(segment?.names) && segment.names.some(name=>kept.has(name))).map(segment=>String(segment.text || ''))};
 }
 
 function resolvePlannerMode(config = {}) {
@@ -3385,7 +3423,7 @@ async function castCommunityVoices(raw, config, chosen, cast, prefetch) {
 // {{choirPrompt}} in the user's preset, so it is never sent twice.
 // Both are bounded: the interceptor runs for every user's every chat. Recently used entries stay.
 const injectContexts = new Map(), injectUsers = new Map(), INJECT_KEPT = 500;
-const remember = (map, key, value) => { map.delete(key); map.set(key, value); if (map.size > INJECT_KEPT) map.delete(map.keys().next().value); };
+const remember = (map, key, value, kept = INJECT_KEPT) => { map.delete(key); map.set(key, value); if (map.size > kept) map.delete(map.keys().next().value); };
 const injectContextKey=(userId,chatId)=>JSON.stringify([userId || '',chatId]);
 const injectFile = chatId => `inject/${encodeURIComponent(chatId)}.json`;
 async function loadInjectContext(userId, chatId) {
@@ -3404,10 +3442,60 @@ async function loadInjectContext(userId, chatId) {
   remember(injectContexts, key, info);
   return info;
 }
+// Find with LLM reads the instructions each chat's replies are written from (presetSkipDigest) as
+// the interceptor sees them: the preset with its block toggles and macros applied, the card and the
+// lorebook. The latest digest is kept per chat. Until the Planner has checked a digest (its key
+// names the set of tags), each reply offers it to the user's pages, so an automatic check runs
+// once per preset, not once per reply.
+const skipDigests = new Map(), SKIP_DIGESTS_KEPT = 100, skipCheckedKeys = new Map(), SKIP_CHECKED_KEPT = 200, skipChecking = new Set();
+const skipDigestFile = chatId => `skipdigest/${encodeURIComponent(chatId)}.json`;
+async function readStored(path, userId) {
+  const storage = spindle.userStorage;
+  try {
+    if (typeof storage?.read === 'function') return JSON.parse(await storage.read(path, userId || undefined));
+    return (await storage?.getJson(path, { fallback: null, ...(userId ? { userId } : {}) })) ?? null;
+  } catch { return null; }
+}
+async function writeStored(path, value, userId) { try { await spindle.userStorage?.setJson(path, value, userId ? { userId } : {}); } catch {} }
+async function checkedSkipKeys(userId) {
+  const owner = userId || '';
+  if (!skipCheckedKeys.has(owner)) {
+    const stored = await readStored('skip-checked.json', userId);
+    if (!skipCheckedKeys.has(owner)) remember(skipCheckedKeys, owner, new Set(Array.isArray(stored?.keys) ? stored.keys.filter(key => typeof key === 'string').slice(-SKIP_CHECKED_KEPT) : []));
+  }
+  return skipCheckedKeys.get(owner);
+}
+async function markSkipChecked(userId, key) {
+  const keys = await checkedSkipKeys(userId);
+  keys.delete(key); keys.add(key);
+  while (keys.size > SKIP_CHECKED_KEPT) keys.delete(keys.values().next().value);
+  await writeStored('skip-checked.json', { keys: [...keys] }, userId);
+}
+async function loadSkipDigest(userId, chatId) {
+  const key = injectContextKey(userId, chatId);
+  if (skipDigests.has(key)) return skipDigests.get(key);
+  const stored = await readStored(skipDigestFile(chatId), userId);
+  const digest = typeof stored?.key === 'string' && Array.isArray(stored.names) && Array.isArray(stored.segments) ? stored : null;
+  if (digest && !skipDigests.has(key)) remember(skipDigests, key, digest, SKIP_DIGESTS_KEPT);
+  return skipDigests.get(key) ?? digest;
+}
+async function offerSkipDigest(userId, chatId, digest) {
+  try {
+    const known = await loadSkipDigest(userId, chatId);
+    remember(skipDigests, injectContextKey(userId, chatId), digest, SKIP_DIGESTS_KEPT);
+    if (known?.key !== digest.key) await writeStored(skipDigestFile(chatId), digest, userId);
+    if (!(await checkedSkipKeys(userId)).has(digest.key)) spindle.sendToFrontend({ namespace: 'choir', event: 'skipDigest', chatId, key: digest.key }, userId);
+  } catch {}
+}
 const injectionWanted = (info, delivery, generationType) => info?.delivery === delivery && (generationType === undefined || ['normal', 'regenerate', 'swipe'].includes(generationType));
 if (typeof spindle !== 'undefined' && typeof spindle?.registerInterceptor === 'function') {
   spindle.registerInterceptor(async (messages, context) => {
     if (context?.chatId && context?.userId) remember(injectUsers, context.chatId, context.userId);
+    // The instructions are read for Find with LLM; that never holds up the reply.
+    if (context?.chatId && !context?.dryRun && (context?.generationType === undefined || ['normal', 'regenerate', 'swipe'].includes(context.generationType))) {
+      let digest = null; try { digest = presetSkipDigest(messages); } catch {}
+      if (digest) void offerSkipDigest(context?.userId, context.chatId, digest);
+    }
     // Earlier replies keep their blocks in the chat; the model never needs to reread them.
     // A reply cut off mid-note (stopped or truncated) leaves an unclosed block; it goes too.
     const cleaned = messages.map(message => message.role === 'assistant' && typeof message.content === 'string' && message.content.includes('<!--') ? { ...message, content: stripInjectedPlan(message.content) } : message);
@@ -3748,18 +3836,31 @@ spindle.onFrontendMessage((message, userId, frontendSessionId) => {
       send({result:{skip:skippedLines(lines,labels)}});return;
     }
     if (message.action === 'skipRules') {
-      // Find with LLM (Custom skip rules): one Planner call over what the current rules still leave.
+      // Find with LLM (Custom skip rules): one Planner call over what the current rules still leave
+      // in the latest replies, and over the tags this chat's instructions mention (presetSkipDigest).
       const text=(value,limit)=>Array.from(String(value ?? '')).slice(0,limit).join('');
       const survey={tags:(Array.isArray(input.tags)?input.tags:[]).slice(0,40).map(tag=>({name:text(tag?.name,80),count:Math.max(1,Math.min(999,Number(tag?.count) || 1)),sample:text(tag?.sample,160)})).filter(tag=>tag.name),
         lines:(Array.isArray(input.lines)?input.lines:[]).slice(0,60).map(line=>text(line,160)).filter(Boolean)};
-      const connection=input.connectionId?await spindle.connections.get(input.connectionId,userId):(await spindle.connections.list(userId)).find(profile=>profile.is_default);
-      if(controller.signal.aborted)return;
-      if(!connection?.model)throw new Error('Select a Planner LLM connection to find skip rules.');
-      progress({stage:'Finding skip rules',provider:connection.provider,model:connection.model});
-      const content=(await generateRaw({choirPurpose:'Skip rule finder',type:'raw',userId,model:connection.model,connection_id:connection.id,messages:skipRulePrompt(survey),
-        ...textGenerationOptions(connection,{max_tokens:2048,temperature:0}),signal:controller.signal})).content;
-      if(controller.signal.aborted)return;
-      send({result:{rules:parseSkipRules(content)}});return;
+      const digest=typeof input.chatId==='string' && input.chatId?await loadSkipDigest(userId,input.chatId):null;
+      const preset=presetDigestFor(digest,text(input.ignoredTags,8000)),checked=digest?await checkedSkipKeys(userId):null;
+      // An automatic check runs once per set of preset tags, even with Choir open on several devices.
+      const checking=input.auto===true && digest?JSON.stringify([userId || '',digest.key]):null;
+      if(input.auto===true && (!digest || skipChecking.has(checking) || checked.has(digest.key))){send({result:{rules:[],checked:true}});return;}
+      if(checking)skipChecking.add(checking);
+      try{
+        if(!survey.tags.length && !survey.lines.length && !preset.names.length){if(digest)await markSkipChecked(userId,digest.key);send({result:{rules:[],nothing:true}});return;}
+        const connection=input.connectionId?await spindle.connections.get(input.connectionId,userId):(await spindle.connections.list(userId)).find(profile=>profile.is_default);
+        if(controller.signal.aborted)return;
+        if(!connection?.model)throw new Error('Select a Planner LLM connection to find skip rules.');
+        progress({stage:'Finding skip rules',provider:connection.provider,model:connection.model});
+        const content=(await generateRaw({choirPurpose:'Skip rule finder',type:'raw',userId,model:connection.model,connection_id:connection.id,messages:skipRulePrompt(survey,preset),
+          ...textGenerationOptions(connection,{max_tokens:2048,temperature:0}),signal:controller.signal})).content;
+        if(controller.signal.aborted)return;
+        if(digest)await markSkipChecked(userId,digest.key);
+        // A rule for a tag the instructions mention is kept even when no recent reply shows it yet.
+        const mentioned=new Set(preset.names),inPreset=rule=>rule.kind==='TAG' && (mentioned.has(rule.rule.toLowerCase()) || mentioned.has(rule.rule.toLowerCase().replace(/:.*$/,':*')));
+        send({result:{rules:parseSkipRules(content).map(rule=>({...rule,inPreset:inPreset(rule)}))}});return;
+      }finally{if(checking)skipChecking.delete(checking);}
     }
     if (message.action === 'sfx') {
       const segments=Array.isArray(input.segments)?input.segments.filter(segment=>typeof segment?.text==='string' && segment.text.trim()):[];

@@ -1947,6 +1947,56 @@ test('Find with LLM asks the Planner connection once and returns only well-forme
   assert.match((await h.result()).message.error,/Connection refused/);
 });
 
+test('Find with LLM reads the preset through the interceptor, and an automatic check runs once per set of preset tags',async()=>{
+  const files=new Map(),requests=[];
+  const userStorage={getJson:async(path,{fallback})=>files.has(path)?structuredClone(files.get(path)):fallback,setJson:async(path,value)=>{files.set(path,structuredClone(value));}};
+  let interceptor;
+  const h=await harness(async input=>{requests.push(input);return {content:'TAG|sola_choices|choice menu for the user\nTAG|steel:steady|speech\nTAG|invented|x'};},null,null,null,null,null,{},{registerInterceptor:handler=>{interceptor=handler;},registerMacro:()=>{},userStorage});
+  const settle=()=>new Promise(resolve=>setTimeout(resolve,20));
+  const answer=async id=>{for(let index=0;index<400;index++){const found=h.sent.find(item=>item.message.id===id && (item.message.result!==undefined || item.message.error!==undefined));if(found)return found.message;await settle();}throw new Error('no answer for '+id);};
+  const offers=()=>h.sent.filter(item=>item.message.event==='skipDigest');
+  const prompt=[{role:'system',content:'Always end with <sola_choices>numbered options for the user</sola_choices>. Speech goes in <steel:steady>.'},{role:'user',content:'Hi'}];
+  // A preview of the prompt is not a reply: nothing is read.
+  await interceptor(prompt,{chatId:'chat-p',userId:'user-a',generationType:'normal',dryRun:true});await settle();
+  assert.equal(offers().length,0);assert.equal(files.has('skipdigest/chat-p.json'),false);
+  const reply=await interceptor(prompt,{chatId:'chat-p',userId:'user-a',generationType:'normal'});await settle();
+  assert.equal(reply.messages.length,2,'the prompt itself is unchanged');
+  assert.equal(offers().length,1);const {key}=offers()[0].message;
+  assert.equal(offers()[0].message.chatId,'chat-p');assert.equal(offers()[0].user,'user-a');assert.equal(offers()[0].options,undefined,'every page of the user hears it');
+  assert.deepEqual(Array.from(files.get('skipdigest/chat-p.json').names),['sola_choices','steel:*']);
+  // Not checked yet: the next reply offers it again.
+  await interceptor(prompt,{chatId:'chat-p',userId:'user-a',generationType:'swipe'});await settle();assert.equal(offers().length,2);
+  // Nothing in the replies and no preset read for this chat: no Planner call.
+  h.send('skipRules',{tags:[],lines:[],chatId:'chat-none'},'nothing');
+  assert.equal((await answer('nothing')).result.nothing,true);assert.equal(requests.length,0);
+  // A click sends the instructions with the replies survey; rules for tags they mention are marked.
+  h.send('skipRules',{tags:[],lines:[],chatId:'chat-p',ignoredTags:'payload',connectionId:'llm-a'},'click');
+  const clicked=await answer('click');
+  assert.equal(clicked.error,undefined);
+  assert.deepEqual(Array.from(clicked.result.rules,rule=>[rule.rule,rule.inPreset]),[['sola_choices',true],['steel:steady',true],['invented',false]]);
+  assert.equal(requests.length,1);
+  assert.match(requests[0].messages[1].content,/^Tags the instructions mention: <sola_choices>, <steel:…>$/m);
+  assert.match(requests[0].messages[1].content,/numbered options for the user/);
+  // Checked now, and saved: replies stop offering it, and an automatic check makes no call.
+  assert.deepEqual(Array.from(files.get('skip-checked.json').keys),[key]);
+  await interceptor(prompt,{chatId:'chat-p',userId:'user-a',generationType:'normal'});await settle();assert.equal(offers().length,2);
+  h.send('skipRules',{tags:[],lines:[],chatId:'chat-p',auto:true},'auto-again');
+  assert.equal((await answer('auto-again')).result.checked,true);assert.equal(requests.length,1);
+  // A new tag makes a new set: offered again, and the tags the rules already skip are left out.
+  const grown=[{role:'system',content:prompt[0].content+' Track mood in <monitor>.'},prompt[1]];
+  await interceptor(grown,{chatId:'chat-p',userId:'user-a',generationType:'normal'});await settle();
+  assert.equal(offers().length,3);assert.notEqual(offers()[2].message.key,key);
+  h.send('skipRules',{tags:[],lines:[],chatId:'chat-p',ignoredTags:'sola_choices',auto:true},'auto-new');
+  await answer('auto-new');assert.equal(requests.length,2);
+  assert.match(requests[1].messages[1].content,/^Tags the instructions mention: <steel:…>, <monitor>$/m);
+  // The same new set on two devices at once: one Planner call.
+  const third=[{role:'system',content:grown[0].content+' Asides go in <side_note>.'},prompt[1]];
+  await interceptor(third,{chatId:'chat-p',userId:'user-a',generationType:'normal'});await settle();
+  h.send('skipRules',{tags:[],lines:[],chatId:'chat-p',auto:true},'device-1');h.send('skipRules',{tags:[],lines:[],chatId:'chat-p',auto:true},'device-2','user-a','session-b');
+  const devices=[await answer('device-1'),await answer('device-2')];
+  assert.equal(requests.length,3,'two devices, one call');assert.equal(devices.filter(item=>item.result.checked).length,1);
+});
+
 test('the casting instruction names the tag rules already skipped, so the model writes no SKIP rows for them',async()=>{
   const files=new Map(),userStorage={getJson:async(path,{fallback})=>files.has(path)?structuredClone(files.get(path)):fallback,setJson:async(path,value)=>{files.set(path,structuredClone(value));}};
   let interceptor;const h=await harness(null,null,null,null,null,null,{},{registerInterceptor:handler=>{interceptor=handler;},registerMacro:()=>{},userStorage});

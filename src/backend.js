@@ -1,4 +1,4 @@
-import { musicMp3Header, injectionPrompt, stripInjectedPlan, skipRulePrompt, parseSkipRules, parseCastRows, backendRequestKind, cardAnalysisRoles, reconcileCastDuplicates, castIdentityResolver, validateCastConfig, validatePlan, npcCastActor, parsePlanJson, resolvePlanReferences, castReply, speechSourceUnits, normalizeName, unisonSpeakers, fastClassifyPlan, resolvePlannerMode, soundCuePrompt, parseSoundCues, rankMusic, MUSIC_GENRES, skipCheckPrompt, parseSkipRows, skippedLines, DELIVERY_CONTEXT_RULES } from './core.js';
+import { musicMp3Header, injectionPrompt, stripInjectedPlan, skipRulePrompt, parseSkipRules, presetSkipDigest, presetDigestFor, parseCastRows, backendRequestKind, cardAnalysisRoles, reconcileCastDuplicates, castIdentityResolver, validateCastConfig, validatePlan, npcCastActor, parsePlanJson, resolvePlanReferences, castReply, speechSourceUnits, normalizeName, unisonSpeakers, fastClassifyPlan, resolvePlannerMode, soundCuePrompt, parseSoundCues, rankMusic, MUSIC_GENRES, skipCheckPrompt, parseSkipRows, skippedLines, DELIVERY_CONTEXT_RULES } from './core.js';
 
 async function jevPost(url, headers, payload, signal) {
   signal?.throwIfAborted();
@@ -863,7 +863,7 @@ async function castCommunityVoices(raw, config, chosen, cast, prefetch) {
 // {{choirPrompt}} in the user's preset, so it is never sent twice.
 // Both are bounded: the interceptor runs for every user's every chat. Recently used entries stay.
 const injectContexts = new Map(), injectUsers = new Map(), INJECT_KEPT = 500;
-const remember = (map, key, value) => { map.delete(key); map.set(key, value); if (map.size > INJECT_KEPT) map.delete(map.keys().next().value); };
+const remember = (map, key, value, kept = INJECT_KEPT) => { map.delete(key); map.set(key, value); if (map.size > kept) map.delete(map.keys().next().value); };
 const injectContextKey=(userId,chatId)=>JSON.stringify([userId || '',chatId]);
 const injectFile = chatId => `inject/${encodeURIComponent(chatId)}.json`;
 async function loadInjectContext(userId, chatId) {
@@ -882,10 +882,60 @@ async function loadInjectContext(userId, chatId) {
   remember(injectContexts, key, info);
   return info;
 }
+// Find with LLM reads the instructions each chat's replies are written from (presetSkipDigest) as
+// the interceptor sees them: the preset with its block toggles and macros applied, the card and the
+// lorebook. The latest digest is kept per chat. Until the Planner has checked a digest (its key
+// names the set of tags), each reply offers it to the user's pages, so an automatic check runs
+// once per preset, not once per reply.
+const skipDigests = new Map(), SKIP_DIGESTS_KEPT = 100, skipCheckedKeys = new Map(), SKIP_CHECKED_KEPT = 200, skipChecking = new Set();
+const skipDigestFile = chatId => `skipdigest/${encodeURIComponent(chatId)}.json`;
+async function readStored(path, userId) {
+  const storage = spindle.userStorage;
+  try {
+    if (typeof storage?.read === 'function') return JSON.parse(await storage.read(path, userId || undefined));
+    return (await storage?.getJson(path, { fallback: null, ...(userId ? { userId } : {}) })) ?? null;
+  } catch { return null; }
+}
+async function writeStored(path, value, userId) { try { await spindle.userStorage?.setJson(path, value, userId ? { userId } : {}); } catch {} }
+async function checkedSkipKeys(userId) {
+  const owner = userId || '';
+  if (!skipCheckedKeys.has(owner)) {
+    const stored = await readStored('skip-checked.json', userId);
+    if (!skipCheckedKeys.has(owner)) remember(skipCheckedKeys, owner, new Set(Array.isArray(stored?.keys) ? stored.keys.filter(key => typeof key === 'string').slice(-SKIP_CHECKED_KEPT) : []));
+  }
+  return skipCheckedKeys.get(owner);
+}
+async function markSkipChecked(userId, key) {
+  const keys = await checkedSkipKeys(userId);
+  keys.delete(key); keys.add(key);
+  while (keys.size > SKIP_CHECKED_KEPT) keys.delete(keys.values().next().value);
+  await writeStored('skip-checked.json', { keys: [...keys] }, userId);
+}
+async function loadSkipDigest(userId, chatId) {
+  const key = injectContextKey(userId, chatId);
+  if (skipDigests.has(key)) return skipDigests.get(key);
+  const stored = await readStored(skipDigestFile(chatId), userId);
+  const digest = typeof stored?.key === 'string' && Array.isArray(stored.names) && Array.isArray(stored.segments) ? stored : null;
+  if (digest && !skipDigests.has(key)) remember(skipDigests, key, digest, SKIP_DIGESTS_KEPT);
+  return skipDigests.get(key) ?? digest;
+}
+async function offerSkipDigest(userId, chatId, digest) {
+  try {
+    const known = await loadSkipDigest(userId, chatId);
+    remember(skipDigests, injectContextKey(userId, chatId), digest, SKIP_DIGESTS_KEPT);
+    if (known?.key !== digest.key) await writeStored(skipDigestFile(chatId), digest, userId);
+    if (!(await checkedSkipKeys(userId)).has(digest.key)) spindle.sendToFrontend({ namespace: 'choir', event: 'skipDigest', chatId, key: digest.key }, userId);
+  } catch {}
+}
 const injectionWanted = (info, delivery, generationType) => info?.delivery === delivery && (generationType === undefined || ['normal', 'regenerate', 'swipe'].includes(generationType));
 if (typeof spindle !== 'undefined' && typeof spindle?.registerInterceptor === 'function') {
   spindle.registerInterceptor(async (messages, context) => {
     if (context?.chatId && context?.userId) remember(injectUsers, context.chatId, context.userId);
+    // The instructions are read for Find with LLM; that never holds up the reply.
+    if (context?.chatId && !context?.dryRun && (context?.generationType === undefined || ['normal', 'regenerate', 'swipe'].includes(context.generationType))) {
+      let digest = null; try { digest = presetSkipDigest(messages); } catch {}
+      if (digest) void offerSkipDigest(context?.userId, context.chatId, digest);
+    }
     // Earlier replies keep their blocks in the chat; the model never needs to reread them.
     // A reply cut off mid-note (stopped or truncated) leaves an unclosed block; it goes too.
     const cleaned = messages.map(message => message.role === 'assistant' && typeof message.content === 'string' && message.content.includes('<!--') ? { ...message, content: stripInjectedPlan(message.content) } : message);
@@ -1226,18 +1276,31 @@ spindle.onFrontendMessage((message, userId, frontendSessionId) => {
       send({result:{skip:skippedLines(lines,labels)}});return;
     }
     if (message.action === 'skipRules') {
-      // Find with LLM (Custom skip rules): one Planner call over what the current rules still leave.
+      // Find with LLM (Custom skip rules): one Planner call over what the current rules still leave
+      // in the latest replies, and over the tags this chat's instructions mention (presetSkipDigest).
       const text=(value,limit)=>Array.from(String(value ?? '')).slice(0,limit).join('');
       const survey={tags:(Array.isArray(input.tags)?input.tags:[]).slice(0,40).map(tag=>({name:text(tag?.name,80),count:Math.max(1,Math.min(999,Number(tag?.count) || 1)),sample:text(tag?.sample,160)})).filter(tag=>tag.name),
         lines:(Array.isArray(input.lines)?input.lines:[]).slice(0,60).map(line=>text(line,160)).filter(Boolean)};
-      const connection=input.connectionId?await spindle.connections.get(input.connectionId,userId):(await spindle.connections.list(userId)).find(profile=>profile.is_default);
-      if(controller.signal.aborted)return;
-      if(!connection?.model)throw new Error('Select a Planner LLM connection to find skip rules.');
-      progress({stage:'Finding skip rules',provider:connection.provider,model:connection.model});
-      const content=(await generateRaw({choirPurpose:'Skip rule finder',type:'raw',userId,model:connection.model,connection_id:connection.id,messages:skipRulePrompt(survey),
-        ...textGenerationOptions(connection,{max_tokens:2048,temperature:0}),signal:controller.signal})).content;
-      if(controller.signal.aborted)return;
-      send({result:{rules:parseSkipRules(content)}});return;
+      const digest=typeof input.chatId==='string' && input.chatId?await loadSkipDigest(userId,input.chatId):null;
+      const preset=presetDigestFor(digest,text(input.ignoredTags,8000)),checked=digest?await checkedSkipKeys(userId):null;
+      // An automatic check runs once per set of preset tags, even with Choir open on several devices.
+      const checking=input.auto===true && digest?JSON.stringify([userId || '',digest.key]):null;
+      if(input.auto===true && (!digest || skipChecking.has(checking) || checked.has(digest.key))){send({result:{rules:[],checked:true}});return;}
+      if(checking)skipChecking.add(checking);
+      try{
+        if(!survey.tags.length && !survey.lines.length && !preset.names.length){if(digest)await markSkipChecked(userId,digest.key);send({result:{rules:[],nothing:true}});return;}
+        const connection=input.connectionId?await spindle.connections.get(input.connectionId,userId):(await spindle.connections.list(userId)).find(profile=>profile.is_default);
+        if(controller.signal.aborted)return;
+        if(!connection?.model)throw new Error('Select a Planner LLM connection to find skip rules.');
+        progress({stage:'Finding skip rules',provider:connection.provider,model:connection.model});
+        const content=(await generateRaw({choirPurpose:'Skip rule finder',type:'raw',userId,model:connection.model,connection_id:connection.id,messages:skipRulePrompt(survey,preset),
+          ...textGenerationOptions(connection,{max_tokens:2048,temperature:0}),signal:controller.signal})).content;
+        if(controller.signal.aborted)return;
+        if(digest)await markSkipChecked(userId,digest.key);
+        // A rule for a tag the instructions mention is kept even when no recent reply shows it yet.
+        const mentioned=new Set(preset.names),inPreset=rule=>rule.kind==='TAG' && (mentioned.has(rule.rule.toLowerCase()) || mentioned.has(rule.rule.toLowerCase().replace(/:.*$/,':*')));
+        send({result:{rules:parseSkipRules(content).map(rule=>({...rule,inPreset:inPreset(rule)}))}});return;
+      }finally{if(checking)skipChecking.delete(checking);}
     }
     if (message.action === 'sfx') {
       const segments=Array.isArray(input.segments)?input.segments.filter(segment=>typeof segment?.text==='string' && segment.text.trim()):[];

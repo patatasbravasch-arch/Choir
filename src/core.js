@@ -1794,17 +1794,21 @@ export function skipRuleSurvey(replies, ignoredTags='', names=[]) {
 const SKIP_RULE_SYSTEM = `You set up an audiobook reader for AI roleplay replies. It reads only the STORY: narration, dialogue, and the thoughts, texts or letters of characters inside the scene. Everything else should be skipped: trackers, status panels, HUDs, stat blocks, scene headers, menus and choice lists for the user, check-ins, monitors, planning or continuity notes, notes to the reader.
 
 You get the tags found in recent replies, each with how often it appeared and a sample of its text, and the lines the reader still reads that may not be story.
+You may also get the tags the roleplay model's instructions (its preset, card and lorebook) mention, with excerpts around them. They say what a tag is for: a tag the instructions ask the model to write as a tracker, panel, menu or note is not story even when no reply shows it yet. Most tags in instructions only organize the instructions and never reach a reply: leave those out. Tags for speech styling or narration are story.
 Answer one rule per line, nothing else:
 TAG|tag name|why it is not story
 TEXT|marker|why it is not story
-A TAG rule skips every block in that tag, or with that .class or #id. Name a tag only when its sample is not story; tags that wrap dialogue or narration, such as speech styling, are story.
+A TAG rule skips every block in that tag, or with that .class or #id. Name a tag only when its sample, or what the instructions say about it, shows it is not story; tags that wrap dialogue or narration, such as speech styling, are story.
 A TEXT rule skips every line containing the marker. Use a fixed label that only non-story lines contain, such as "Active Pressures:" or "[POV]": at least 3 characters, no commas.
 Prefer one TAG rule over many TEXT rules for lines inside the same block. Answer NONE when everything left is story.`;
 
-export function skipRulePrompt(survey) {
+export function skipRulePrompt(survey, preset=null) {
   const tags=(survey?.tags || []).map(tag=>`${/^[.#]/.test(tag.name)?tag.name:`<${tag.name}>`} ×${tag.count}: ${tag.sample || '(no text)'}`).join('\n') || 'none';
   const lines=(survey?.lines || []).join('\n') || 'none';
-  return [{role:'system',content:SKIP_RULE_SYSTEM},{role:'user',content:`Tags:\n${tags}\n\nLines:\n${lines}`}];
+  // Tags the instructions mention (presetDigestFor), with the text around them.
+  const mentioned=(preset?.names || []).map(name=>/^[.#]/.test(name)?name:`<${name.replace(/:\*$/,':…')}>`).join(', ');
+  const instructions=mentioned?`\n\nTags the instructions mention: ${mentioned}\n\nInstruction excerpts (… marks a cut):\n${(preset.segments || []).join('\n…\n')}`:'';
+  return [{role:'system',content:SKIP_RULE_SYSTEM},{role:'user',content:`Tags in recent replies:\n${tags}\n\nLines:\n${lines}${instructions}`}];
 }
 
 // Rows the Planner answered. Custom skip rules split on spaces and commas, so a TEXT marker
@@ -1816,7 +1820,7 @@ export function parseSkipRules(text) {
     let rule='';
     if(/^TAG$/i.test(kind)){const name=value.replace(/^<\/?|\/?>$/g,'').toLowerCase();if(/^(?:[a-z][\w:-]*|[.#][\w:-]+)$/.test(name))rule=name;}
     else if(/^TEXT$/i.test(kind)){const marker=value.replace(/^["“'‘`]+|["”'’`]+$/g,'').replace(/\s+/g,'');if([...marker].length>=3 && !/[,;]/.test(marker))rule=marker;}
-    if(rule && !rules.has(rule.toLowerCase()) && rules.size<20)rules.set(rule.toLowerCase(),{kind:kind.toUpperCase(),rule,reason:why.join(' | ').slice(0,160)});
+    if(rule && !rules.has(rule.toLowerCase()) && rules.size<30)rules.set(rule.toLowerCase(),{kind:kind.toUpperCase(),rule,reason:why.join(' | ').slice(0,160)});
   }
   return [...rules.values()];
 }
@@ -1833,6 +1837,40 @@ export function skipRuleEffect(replies, ignoredTags, rule, names=[]) {
     }
   }
   return {removed,story};
+}
+
+// Find with LLM also reads the instructions the replies are written from: the system messages of
+// the prompt (preset, card, lorebook) as Choir's interceptor sees them. Each tag they mention keeps
+// the text around its first mention, so the Planner learns what a tag is for before any reply
+// shows it. Speech styling tags (<steel:steady>) count once per name, as steel:*. The excerpts
+// share one budget: instructions that name many tags get shorter ones. The key names the set of
+// tags, so the same preset gives the same key on every reply, whatever its macros print.
+const DIGEST_CHARS=24000,DIGEST_TAGS=200;
+const messageText=content=>typeof content==='string'?content:Array.isArray(content)?content.map(part=>typeof part?.text==='string'?part.text:'').join('\n'):'';
+export function presetSkipDigest(messages) {
+  const text=(Array.isArray(messages)?messages:[]).filter(message=>message?.role==='system').map(message=>messageText(message.content)).join('\n\n').replace(/\r\n?/g,'\n').replace(BLANK_SPACES,' ');
+  const first=new Map();
+  for(const match of text.matchAll(/<([a-z][\w-]*)(:[\w-]+)?(?=[\s/>])(?:"[^"]*"|'[^']*'|[^'">])*>/gi)){
+    const name=match[1].toLowerCase();if(EMPTY_TAGS.has(name))continue;
+    // A plain tag counts only with a class or id, as in the replies survey.
+    const className=tagAttribute(match[0],'class').split(/\s+/)[0],idName=tagAttribute(match[0],'id');
+    const key=match[2]?name+':*':!PLAIN_TAGS.has(name)?name:/^[\w:-]+$/.test(className)?'.'+className.toLowerCase():/^[\w:-]+$/.test(idName)?'#'+idName.toLowerCase():'';
+    if(key && !first.has(key)){first.set(key,match.index);if(first.size>=DIGEST_TAGS)break;}
+  }
+  if(!first.size)return null;
+  const each=Math.max(120,Math.min(400,Math.floor(DIGEST_CHARS/first.size))),merged=[];
+  const spans=[...first].map(([name,at])=>({from:Math.max(0,at-Math.floor(each*.35)),to:Math.min(text.length,at+Math.ceil(each*.65)),names:[name]})).sort((a,b)=>a.from-b.from);
+  for(const span of spans){const last=merged.at(-1);if(last && span.from<=last.to){last.to=Math.max(last.to,span.to);last.names.push(...span.names);}else merged.push(span);}
+  const names=[...first.keys()];let hash=0x811c9dc5;
+  for(const char of [...names].sort().join('\n')){hash^=char.codePointAt(0);hash=Math.imul(hash,0x01000193)>>>0;}
+  return {key:hash.toString(36),names,segments:merged.map(span=>({text:text.slice(span.from,span.to).replace(/\s+/g,' ').trim(),names:span.names}))};
+}
+// The digest as the Planner gets it: without the tags the user's rules already skip, and without
+// excerpts left with no tag.
+export function presetDigestFor(digest, ignoredTags='') {
+  const ignored=new Set(ignoredTagNames(ignoredTags));
+  const names=(Array.isArray(digest?.names)?digest.names:[]).filter(name=>typeof name==='string' && !ignored.has(name)),kept=new Set(names);
+  return {names,segments:(Array.isArray(digest?.segments)?digest.segments:[]).filter(segment=>Array.isArray(segment?.names) && segment.names.some(name=>kept.has(name))).map(segment=>String(segment.text || ''))};
 }
 
 export function resolvePlannerMode(config = {}) {

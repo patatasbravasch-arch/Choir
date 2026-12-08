@@ -484,6 +484,8 @@ async function harness(mixerPreferences,mobile=false){
         }
         else if(request.action==='skipRules'){
           if(state.skipRulesError){backend({namespace:'choir',id:request.id,error:state.skipRulesError});return;}
+          // A held answer, as from a slow Planner: the test releases it.
+          if(state.skipRulesGate){const held=structuredClone(state.skipRules || {rules:[]});void state.skipRulesGate.then(()=>backend?.({namespace:'choir',id:request.id,result:held}));return;}
           result=state.skipRules || {rules:[]};
         }
         else if(request.action==='planJev'){backend({namespace:'choir',id:request.id,...(state.jevInvalid?{result:{}}:{error:'Jev classification failed: The object cannot be cloned'})});return;}
@@ -5070,11 +5072,62 @@ test('Find with LLM suggests skip rules from the latest replies, tries each firs
  }finally{await h.close();}
 });
 
-test('Find with LLM makes no call when the latest replies hold only story',async()=>{
+test('Find with LLM says so when neither the replies nor the preset leave anything to ask',async()=>{
  const h=await harness();try{
   h.message.content='Mira laughed. "Fine, you win." The door closed behind them with a soft click.';
-  h.$('findSkipRules').click();await tick();
-  assert.match(h.$('skipRuleStatus').textContent,/only story/);
-  assert.equal(h.requests.filter(request=>request.action==='skipRules').length,0);
+  // The backend decides: it also knows the tags this chat's preset mentions, and makes no Planner call when there is nothing.
+  h.state.skipRules={rules:[],nothing:true};
+  h.$('findSkipRules').click();
+  await until(()=>/only story/.test(h.$('skipRuleStatus').textContent));
+  const request=h.requests.find(request=>request.action==='skipRules');
+  assert.equal(request.input.chatId,'chat-a');assert.deepEqual(request.input.tags,[]);assert.deepEqual(request.input.lines,[]);assert.equal(request.input.auto,undefined);
+ }finally{await h.close();}
+});
+
+test('Check each new preset automatically: off by default; on, an offer adds the safe rules once, leaves the rest for review, and holds the reply until done',async()=>{
+ const h=await harness();try{
+  const doc=h.root.ownerDocument,skipCalls=()=>h.requests.filter(request=>request.action==='skipRules');
+  h.message.content=['Mira laughed. "Fine, you win."','<sola_choices>','1. I take her hand and lead her out.','</sola_choices>','<steel:steady>"Ninety seconds," he said.</steel:steady>'].join('\n');
+  h.state.skipRules={rules:[{kind:'TAG',rule:'sola_choices',reason:'choice list',inPreset:true},{kind:'TAG',rule:'monitor',reason:'mood tracker',inPreset:true},
+    {kind:'TAG',rule:'steel:steady',reason:'styling',inPreset:true},{kind:'TAG',rule:'amber:soft',reason:'styling',inPreset:true},{kind:'TAG',rule:'invented',reason:'x',inPreset:false}]};
+  const box=h.$('autoSkipRules');
+  assert.equal(box.type,'checkbox');assert.equal(box.checked,false);assert.ok(box.closest('label'));
+  assert.equal(box.getAttribute('aria-describedby'),'choir-auto-skip-hint');assert.match(doc.getElementById('choir-auto-skip-hint').textContent,/Off by default/);
+  // Off: an offer from the backend does nothing.
+  h.emitBackend({namespace:'choir',event:'skipDigest',chatId:'chat-a',key:'k1'});await tick();
+  assert.equal(skipCalls().length,0);
+  box.click();await until(()=>h.store.get('settings:global')?.autoSkipRules===true);
+  h.emitBackend({namespace:'choir',event:'skipDigest',chatId:'chat-other',key:'k1'});await tick();
+  assert.equal(skipCalls().length,0,'an offer for another chat is not for this page');
+  const focused=doc.activeElement;
+  h.emitBackend({namespace:'choir',event:'skipDigest',chatId:'chat-a',key:'k1'});
+  await until(()=>/Added 2 skip rules from the new preset: sola_choices, monitor\. 2 more need a look below\./.test(h.$('skipRuleStatus').textContent));
+  assert.equal(skipCalls()[0].input.auto,true);assert.equal(skipCalls()[0].input.chatId,'chat-a');
+  assert.equal(h.$('ignoredTags').value,'sola_choices, monitor');
+  await until(()=>h.store.get('settings:global')?.ignoredTags==='sola_choices, monitor');
+  // A rule that would cut dialogue, and a speech styling tag no reply shows yet, wait unticked; an
+  // invented tag that is neither in the replies nor in the preset is dropped.
+  const boxes=[...h.$('skipSuggestionList').querySelectorAll('input[type="checkbox"]')];
+  assert.deepEqual(boxes.map(item=>[item.value,item.checked]),[['steel:steady',false],['amber:soft',false]]);
+  assert.match(h.$('skipSuggestionList').textContent,/amber:soft styling Not in the last reply yet; this chat's preset mentions it\./);
+  // An automatic check never moves focus.
+  assert.equal(doc.activeElement,focused);
+  boxes[1].checked=true;h.$('addSkipRules').click();
+  assert.equal(h.$('ignoredTags').value,'sola_choices, monitor, amber:soft');
+  // Each set of tags is checked once by this page, however often the backend offers it.
+  h.emitBackend({namespace:'choir',event:'skipDigest',chatId:'chat-a',key:'k1'});await tick();
+  assert.equal(skipCalls().length,1);
+  // With Plan new replies on, a reply that ends during a check waits for it, so it is read without the tracker.
+  let release;h.state.skipRulesGate=new Promise(resolve=>{release=resolve;});
+  h.state.skipRules={rules:[{kind:'TAG',rule:'side_note',reason:'aside to the reader',inPreset:true}]};
+  h.$('auto-plan').click();
+  h.emitBackend({namespace:'choir',event:'skipDigest',chatId:'chat-a',key:'k2'});await until(()=>skipCalls().length===2);
+  h.events.get('GENERATION_ENDED')({generationId:'held-for-skip-check',chatId:'chat-a',messageId:h.message.id,content:h.message.content});
+  await new Promise(resolve=>setTimeout(resolve,300));
+  assert.equal(h.requests.filter(request=>request.action==='plan').length,0,'planning waits for the skip check');
+  assert.match(h.$('status').textContent,/Checking the new preset for skip rules before reading/);
+  release();
+  await until(()=>h.requests.some(request=>request.action==='plan'));
+  assert.match(h.$('ignoredTags').value,/side_note$/);assert.match(h.$('skipRuleStatus').textContent,/Added 1 skip rule from the new preset: side_note\./);
  }finally{await h.close();}
 });
