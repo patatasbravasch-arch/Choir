@@ -441,6 +441,8 @@ async function harness(mixerPreferences,mobile=false){
     onBackendMessage:fn=>{backend=fn;return()=>backend=null;},sendToBackend:request=>{
       // The chat's Plan inside the reply setting is reported on every load; it is kept apart so
       // request counts stay about planning, synthesis and sounds.
+      // The readiness check is answered at once and not counted, like the inject context report.
+      if(request.action==='ping'){setTimeout(()=>backend?.({namespace:'choir',id:request.id,result:state.planFiles?{ready:true,planFiles:true}:{ready:true}}),0);return;}
       if(request.action==='injectContext'){injectContexts.push(structuredClone(request));setTimeout(()=>backend?.({namespace:'choir',id:request.id,result:{interceptor:true,macro:true}}),0);return;}
       requests.push(structuredClone(request));if(request.action==='cancel'){previewControllers.get(request.id)?.abort();return;}
       if(request.action==='freesoundPreview'){
@@ -453,7 +455,9 @@ async function harness(mixerPreferences,mobile=false){
         if(request.action==='plan' && state.held || request.action==='freesound' && state.holdFoley || request.action==='sfx' && state.holdSfx){heldPlans.push(request);return;}
         if(request.action==='plan' && state.failPlanAt===requests.filter(r=>r.action==='plan').length){backend({namespace:'choir',id:request.id,error:'Planner quota exhausted'});return;}
         let result;
-        if(request.action==='ping')result={ready:true};
+        if(state.planFiles && request.action==='planGet')result={value:structuredClone(state.planFiles.get(request.input.key) ?? null)};
+        else if(state.planFiles && request.action==='planSet'){state.planFiles.set(request.input.key,structuredClone(request.input.value));result={saved:true};}
+        else if(state.planFiles && request.action==='planRemove'){state.planFiles.delete(request.input.key);result={removed:true};}
         else if(request.action==='freesound'){
           if(state.foleyError){backend({namespace:'choir',id:request.id,error:state.foleyError});return;}
           const {query,filter}=request.input,bed=/^duration:\[10 TO /.test(filter);
@@ -5130,4 +5134,21 @@ test('Check each new preset automatically: off by default; on, an offer adds the
   await until(()=>h.requests.some(request=>request.action==='plan'));
   assert.match(h.$('ignoredTags').value,/side_note$/);assert.match(h.$('skipRuleStatus').textContent,/Added 1 skip rule from the new preset: side_note\./);
  }finally{await h.close();}
+});
+
+test('saved plans go to the backend\'s plan files, and a settings row moves there when first read',async()=>{
+  const h=await harness();try{
+    const planRows=()=>[...h.store.keys()].filter(key=>key.startsWith('plan:'));
+    // An older backend: the plan is a settings row, as before.
+    await h.plan();assert.equal(planRows().length,1);const legacy=structuredClone(h.store.get(planRows()[0]));
+    // A backend with plan files: the row is read, copied to a file and removed from settings.
+    h.state.planFiles=new Map();h.ctx.settings.remove=async key=>{h.store.delete(key);};
+    await h.reload();h.ctx.settings.remove??=async key=>{h.store.delete(key);};
+    const plans=h.requests.filter(request=>request.action==='plan').length;
+    await h.play();assert.equal(h.requests.filter(request=>request.action==='plan').length,plans,'the saved plan is reused');
+    await until(()=>h.state.planFiles.size===1 && planRows().length===0);
+    assert.equal([...h.state.planFiles.values()][0].content,legacy.content);
+    // A new plan is written straight to a file.
+    await h.plan();assert.equal(planRows().length,0);assert.equal(h.state.planFiles.size,1);
+  }finally{await h.close();}
 });

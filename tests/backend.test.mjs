@@ -2005,3 +2005,18 @@ test('the casting instruction names the tag rules already skipped, so the model 
   const prompt=(await interceptor([{role:'user',content:'Hi'}],{chatId:'chat-s',userId:'user-a',generationType:'normal'})).messages.at(-1).content;
   assert.match(prompt,/Choir already skips everything inside <sola_hud>: write no SKIP rows/);
 });
+
+test('saved plans are kept as one file each in user storage, and the ping says so',async()=>{
+  const files=new Map(),userStorage={getJson:async(path,{fallback})=>files.has(path)?structuredClone(files.get(path)):fallback,setJson:async(path,value)=>{files.set(path,structuredClone(value));},delete:async path=>{files.delete(path);}};
+  const key='plan:'+'a'.repeat(64),call=async(action,input,id)=>{const h=await harness(null,null,null,null,null,null,{},{userStorage});h.send(action,input,id);return (await h.result()).message;};
+  assert.equal((await call('ping',{},'p')).result.planFiles,true);
+  assert.equal((await call('planGet',{key},'g1')).result.value,null);
+  assert.equal((await call('planSet',{key,value:{messageId:'m1',content:'Hi.'}},'s1')).result.saved,true);
+  assert.deepEqual(files.get(`plans/${'a'.repeat(64)}.json`),{messageId:'m1',content:'Hi.'});
+  assert.equal((await call('planGet',{key},'g2')).result.value.messageId,'m1');
+  await call('planRemove',{key},'r1');assert.equal(files.size,0);
+  assert.match((await call('planGet',{key:'plan:../x'},'bad')).error,/Invalid saved plan key/);
+  const none=await harness(null,null,null,null,null,null,{},{});none.send('planGet',{key},'n');
+  assert.match((await none.result()).message.error,/storage is unavailable/);
+  none.send('ping',{},'np');assert.equal((await none.result()).message.result.planFiles,false);
+});
