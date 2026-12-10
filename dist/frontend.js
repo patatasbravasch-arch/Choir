@@ -4788,7 +4788,7 @@ export async function setup(ctx) {
     range.ondblclick=()=>change(100,true);
     number.oninput=()=>{if(number.value.trim() && Number.isFinite(Number(number.value)))change(Number(number.value),true);};
     number.onblur=sync;number.onkeydown=event=>{if(event.key==='Enter'){event.preventDefault();number.blur();}};
-    minus.onclick=()=>change(percent-5,true);plus.onclick=()=>change(percent+5,true);root.setVolumeMaximum=(maximum,value)=>{maxVolume=maximum;maxPercent=maximum*100;range.max=String(maximum);number.max=String(maxPercent);percent=Math.max(0,Math.min(maxPercent,Math.round(value*100)));sync();};sync();return root;
+    minus.onclick=()=>change(percent-5,true);plus.onclick=()=>change(percent+5,true);root.setValue=next=>{const value=Math.max(0,Math.min(maxPercent,Math.round(Number(next)*100)));if(Number.isFinite(value) && value!==percent){percent=value;sync();}};root.setVolumeMaximum=(maximum,value)=>{maxVolume=maximum;maxPercent=maximum*100;range.max=String(maximum);number.max=String(maxPercent);percent=Math.max(0,Math.min(maxPercent,Math.round(value*100)));sync();};sync();return root;
   }
   const masterLabel=document.createElement('div');masterLabel.className='cm-master';masterLabel.textContent='Master';
   const masterReadout=document.createElement('span');masterReadout.className='cm-percent';masterReadout.setAttribute('aria-hidden','true');const masterVolume=makeMixerVolume('Master',mixerState.master,masterReadout,value=>{mixerState.master=value;applyVolume();},mixerState.volumeLimits.master);masterLabel.append(masterVolume,masterReadout);
@@ -5211,7 +5211,70 @@ export async function setup(ctx) {
     hold.run();
     return hold;
   }
-  let mixerRowsSignature='';
+  // The channel rows are rebuilt only when their structure changes: the speakers, the volume limits
+  // or the speed sliders. Everything else (active speaker, mute and no-voice icons, levels, tabs)
+  // is updated in place, so clip changes and saved edits no longer rebuild every slider.
+  let mixerRowsSignature='',shownSpeaker,mixerEmpty=null;
+  const mixerRows=[],mixerTabs=new Map();
+  const setAttr=(node,name,value)=>{if(node.getAttribute(name)!==value)node.setAttribute(name,value);};
+  function mixerChannel(speaker){
+    if(!Object.hasOwn(mixerState.channels,speaker))Object.defineProperty(mixerBaseline.channels,speaker,{value:{volume:1,mute:false},writable:true,enumerable:true,configurable:true});
+    const channel=Object.hasOwn(mixerState.channels,speaker)?mixerState.channels[speaker]:{volume:Math.min(1,mixerState.volumeLimits.voices),mute:false};channel.volume=Math.min(channel.volume,mixerState.volumeLimits.voices);
+    if(!Object.hasOwn(mixerState.channels,speaker))Object.defineProperty(mixerState.channels,speaker,{value:channel,writable:true,enumerable:true,configurable:true});
+    return channel;
+  }
+  function makeVoiceRow(doc,speaker){
+    const row=doc.createElement('div');row.className='cm-channel';row.dataset.speaker=speaker;row.dataset.kind='voice';row.dataset.channelGroup='cast';
+    const name=doc.createElement('span');name.className='cm-channel-name';name.textContent=speaker;name.title=speaker;
+    const head=doc.createElement('div');head.className='cm-channel-head';
+    const dot=doc.createElement('span');dot.className='cm-channel-dot';dot.setAttribute('aria-hidden','true');
+    const readout=doc.createElement('span');readout.className='cm-percent';readout.setAttribute('aria-hidden','true');head.append(dot,name,readout);
+    const controls=doc.createElement('div');controls.className='cm-channel-controls';
+    const volume=makeMixerVolume(speaker,mixerChannel(speaker).volume,readout,value=>{mixerChannel(speaker).volume=value;applyVolume();updateGroupingStatus();if(config?.batchSpeech)refreshSectionControls();},mixerState.volumeLimits.voices);
+    const silent=doc.createElement('button');silent.type='button';silent.className='cm-toggle';silent.dataset.kind='silent';silent.setAttribute('aria-label',`${speaker} silent`);silent.title='Silent: mute playback. Audio can still be generated and cached.';
+    silent.onclick=()=>{const channel=mixerChannel(speaker);channel.mute=!channel.mute;applyVolume();renderMixer();if(config?.batchSpeech)refreshSectionControls();persistMixer();};
+    controls.append(volume);head.append(silent);
+    const noVoice=doc.createElement('button');noVoice.type='button';noVoice.className='cm-toggle';noVoice.dataset.kind='no-voice';noVoice.setAttribute('aria-label',`${speaker} no voice`);noVoice.title='No voice: skip this character, including cached playback. No new audio is generated; text and saved audio stay available.';noVoice.onclick=()=>run(()=>setSpeakerExcluded(speaker,!speakerExcluded(speaker)));head.append(noVoice);
+    row.append(head,controls);
+    if(mixerState.layout.voiceSpeeds){
+      const speed=makeMixerTuning(`${speaker} speed in mixer`,{...SPEED_CONTROL,max:mixerState.speedSliderMax,title:SPEED_TITLE,onValue:value=>{stretchSpeedSlider(value);mixerChannel(speaker).speed=value;paintSpeakerSpeeds();applyPlaybackRate();refreshSpeechGrouping();},onCommit:saveMixerValue,onReset:()=>followMasterSpeed(speaker)});
+      const tuning=mixerTuningRow('Speed',speed),followButton=document.createElement('button');tuning.classList.add('cm-channel-speed');followButton.type='button';followButton.className='cm-use-global';followButton.textContent='Use global';followButton.onclick=()=>followMasterSpeed(speaker);tuning.append(followButton);speakerSpeedRows.push({speaker,speed,followButton,inMixer:true});row.append(tuning);
+    }
+    let muted,excluded;
+    return {row,
+      active:()=>currentSpeaker===speaker || currentGroupNames.includes(speaker),
+      update(){
+        const channel=mixerChannel(speaker),isMuted=Boolean(channel.mute),isExcluded=speakerExcluded(speaker);
+        if(muted!==isMuted){muted=isMuted;silent.innerHTML=isMuted?ICON_MUTED:ICON_SOUND;silent.setAttribute('aria-pressed',String(isMuted));}
+        if(excluded!==isExcluded){excluded=isExcluded;row.dataset.noVoice=String(isExcluded);noVoice.innerHTML=isExcluded?ICON_MIC_OFF:ICON_MIC;noVoice.setAttribute('aria-pressed',String(isExcluded));}
+        volume.setValue(channel.volume);
+      }};
+  }
+  function makeSceneRow(doc,kind,name){
+    const row=doc.createElement('div');row.className='cm-channel';row.dataset.kind=kind;row.dataset.speaker=name;row.dataset.channelGroup='scene';
+    const head=doc.createElement('div');head.className='cm-channel-head';const dot=doc.createElement('span');dot.className='cm-channel-dot';dot.setAttribute('aria-hidden','true');
+    const label=doc.createElement('span');label.className='cm-channel-name';label.textContent=name;
+    const readout=doc.createElement('span');readout.className='cm-percent';readout.setAttribute('aria-hidden','true');head.append(dot,label,readout);
+    const controls=doc.createElement('div');controls.className='cm-channel-controls';const volume=makeMixerVolume(name,mixerState[kind],readout,value=>{mixerState[kind]=value;applyVolume();},mixerState.volumeLimits[kind]);
+    controls.append(volume);row.append(head,controls);
+    const isEnabled=()=>kind==='sfx'?config?.enableSfx!==false:kind==='ambience'?config?.enableAmbience!==false:config?.enableMusic===true;
+    return {row,
+      active:()=>kind==='sfx' && currentSpeaker==='SFX',
+      update(){
+        const enabled=String(isEnabled());
+        if(row.dataset.enabled!==enabled){row.dataset.enabled=enabled;row.title=enabled==='true'?`${name} is on.`:`${name} is off. Use its button above to turn it on.`;}
+        volume.setValue(mixerState[kind]);
+      }};
+  }
+  // Clip start and end only change who is speaking, so they skip the full mixer render.
+  function renderPlaybackState(){
+    updateNextControls();
+    if(shownSpeaker!==currentSpeaker){
+      shownSpeaker=currentSpeaker;
+      if(currentSpeaker){const prefix=speakerLabel.ownerDocument.createElement('span');prefix.className='cm-sr-only';prefix.textContent='Speaking: ';speakerLabel.replaceChildren(prefix,currentSpeaker);}else speakerLabel.textContent='Ready to play';
+    }
+    for(const entry of mixerRows)setAttr(entry.row,'aria-current',String(entry.active()));
+  }
   function renderMixer(){
     const doc=root?.ownerDocument || (typeof document!=='undefined'?document:null);
     if(!doc)return;
@@ -5219,64 +5282,41 @@ export async function setup(ctx) {
     refreshAutoPlanControls();
     syncVoiceControls();
     const focused=doc.activeElement,focusLabel=channelsRoot.contains(focused)?focused.getAttribute('aria-label'):null,focusTabKey=channelTabs.contains(focused)?focused.dataset.channelKey:null,scrollTop=channelsRoot.scrollTop;
-    updateNextControls();
     const speakers=new Set((mixerPlaybackSegments ?? plan?.segments ?? []).flatMap(speechMembers).filter(segment=>!segment.kind && segment.speaker).map(segment=>segment.speaker));
-    // The channel rows are rebuilt only when something they show changed. Every saved edit calls
-    // renderMixer, so typing in an unrelated field (a base style, an alias) used to rebuild the
-    // whole panel on each keystroke, also while the mixer was collapsed.
-    const channelState=speaker=>{const channel=Object.hasOwn(mixerState.channels,speaker)?mixerState.channels[speaker]:null;return [speaker,channel?.volume ?? null,Boolean(channel?.mute),channel?.speed ?? null,speakerExcluded(speaker),currentSpeaker===speaker || currentGroupNames.includes(speaker)];};
-    const signature=JSON.stringify([[...speakers].map(channelState),currentSpeaker,mixerState.volumeLimits,mixerState.layout.voiceSpeeds,mixerState.speedSliderMax,mixerState.sfx,mixerState.ambience,mixerState.music,config?.enableSfx!==false,config?.enableAmbience!==false,config?.enableMusic===true,mixerState.channelGroup,mixerState.channelTab]);
-    if(signature===mixerRowsSignature && channelsRoot.childElementCount){paintSpeakerSpeeds();positionMixer();return;}
-    mixerRowsSignature=signature;
-    channelsRoot.replaceChildren();speakerLabel.replaceChildren();
-    if(currentSpeaker){const prefix=doc.createElement('span');prefix.className='cm-sr-only';prefix.textContent='Speaking: ';speakerLabel.append(prefix,doc.createTextNode(currentSpeaker));}else speakerLabel.textContent='Ready to play';
-    for(const speaker of speakers){
-      if(!Object.hasOwn(mixerState.channels,speaker))Object.defineProperty(mixerBaseline.channels,speaker,{value:{volume:1,mute:false},writable:true,enumerable:true,configurable:true});
-      const channel=Object.hasOwn(mixerState.channels,speaker)?mixerState.channels[speaker]:{volume:Math.min(1,mixerState.volumeLimits.voices),mute:false};channel.volume=Math.min(channel.volume,mixerState.volumeLimits.voices);Object.defineProperty(mixerState.channels,speaker,{value:channel,writable:true,enumerable:true,configurable:true});
-      const row=doc.createElement('div');row.className='cm-channel';row.dataset.speaker=speaker;row.dataset.kind='voice';row.dataset.channelGroup='cast';row.dataset.noVoice=String(speakerExcluded(speaker));
-      row.setAttribute('aria-current',String(currentSpeaker===speaker || currentGroupNames.includes(speaker)));const name=doc.createElement('span');name.className='cm-channel-name';name.textContent=speaker;name.title=speaker;
-      const head=doc.createElement('div');head.className='cm-channel-head';
-      const dot=doc.createElement('span');dot.className='cm-channel-dot';dot.setAttribute('aria-hidden','true');
-      const readout=doc.createElement('span');readout.className='cm-percent';readout.setAttribute('aria-hidden','true');head.append(dot,name,readout);
-      const controls=doc.createElement('div');controls.className='cm-channel-controls';
-      const volume=makeMixerVolume(speaker,channel.volume,readout,value=>{channel.volume=value;applyVolume();updateGroupingStatus();if(config?.batchSpeech)refreshSectionControls();},mixerState.volumeLimits.voices);
-      const silent=doc.createElement('button');silent.type='button';silent.className='cm-toggle';silent.dataset.kind='silent';silent.innerHTML=channel.mute?ICON_MUTED:ICON_SOUND;silent.setAttribute('aria-label',`${speaker} silent`);silent.setAttribute('aria-pressed',String(Boolean(channel.mute)));silent.title='Silent: mute playback. Audio can still be generated and cached.';silent.onclick=()=>{channel.mute=!channel.mute;applyVolume();renderMixer();if(config?.batchSpeech)refreshSectionControls();persistMixer();};
-      controls.append(volume);head.append(silent);
-      const noVoice=doc.createElement('button');noVoice.type='button';noVoice.className='cm-toggle';noVoice.dataset.kind='no-voice';noVoice.innerHTML=speakerExcluded(speaker)?ICON_MIC_OFF:ICON_MIC;noVoice.setAttribute('aria-label',`${speaker} no voice`);noVoice.setAttribute('aria-pressed',String(speakerExcluded(speaker)));noVoice.title='No voice: skip this character, including cached playback. No new audio is generated; text and saved audio stay available.';noVoice.onclick=()=>run(()=>setSpeakerExcluded(speaker,!speakerExcluded(speaker)));head.append(noVoice);
-      row.append(head,controls);
-      if(mixerState.layout.voiceSpeeds){
-        const speed=makeMixerTuning(`${speaker} speed in mixer`,{...SPEED_CONTROL,max:mixerState.speedSliderMax,title:SPEED_TITLE,onValue:value=>{stretchSpeedSlider(value);channel.speed=value;paintSpeakerSpeeds();applyPlaybackRate();refreshSpeechGrouping();},onCommit:saveMixerValue,onReset:()=>followMasterSpeed(speaker)});
-        const tuning=mixerTuningRow('Speed',speed),followButton=document.createElement('button');tuning.classList.add('cm-channel-speed');followButton.type='button';followButton.className='cm-use-global';followButton.textContent='Use global';followButton.onclick=()=>followMasterSpeed(speaker);tuning.append(followButton);speakerSpeedRows.push({speaker,speed,followButton,inMixer:true});row.append(tuning);
-      }
-      channelsRoot.append(row);
+    const signature=JSON.stringify([[...speakers],mixerState.volumeLimits,mixerState.layout.voiceSpeeds,mixerState.speedSliderMax]);
+    if(signature!==mixerRowsSignature || !mixerRows.length){
+      mixerRowsSignature=signature;
+      for(const entry of mixerRows)entry.row.remove();mixerRows.length=0;
+      for(const speaker of speakers)mixerRows.push(makeVoiceRow(doc,speaker));
+      for(const [kind,name] of [['sfx','SFX'],['ambience','Ambience'],['music','Music']])mixerRows.push(makeSceneRow(doc,kind,name));
+      channelsRoot.prepend(...mixerRows.map(entry=>entry.row));
     }
-    for(const [kind,name,enabled] of [['sfx','SFX',config?.enableSfx!==false],['ambience','Ambience',config?.enableAmbience!==false],['music','Music',config?.enableMusic===true]]){
-      const row=doc.createElement('div');row.className='cm-channel';row.dataset.kind=kind;row.dataset.speaker=name;row.dataset.channelGroup='scene';row.dataset.enabled=String(enabled);row.title=enabled?`${name} is on.`:`${name} is off. Use its button above to turn it on.`;row.setAttribute('aria-current',String(kind==='sfx' && currentSpeaker==='SFX'));
-      const head=doc.createElement('div');head.className='cm-channel-head';const dot=doc.createElement('span');dot.className='cm-channel-dot';dot.setAttribute('aria-hidden','true');
-      const label=doc.createElement('span');label.className='cm-channel-name';label.textContent=name;
-      const readout=doc.createElement('span');readout.className='cm-percent';readout.setAttribute('aria-hidden','true');head.append(dot,label,readout);
-      const controls=doc.createElement('div');controls.className='cm-channel-controls';const volume=makeMixerVolume(name,mixerState[kind],readout,value=>{mixerState[kind]=value;applyVolume();},mixerState.volumeLimits[kind]);
-      controls.append(volume);row.append(head,controls);channelsRoot.append(row);
-    }
-    const rows=[...channelsRoot.querySelectorAll('.cm-channel')],groups=[['cast','Cast'],['scene','Scene audio']],keys=groups.map(([key])=>key);
+    for(const entry of mixerRows)entry.update();
+    renderPlaybackState();
+    const groups=[['cast','Cast'],['scene','Scene audio']],keys=groups.map(([key])=>key);
     const legacySpeaker=mixerState.channelTab?.startsWith('voice:')?mixerState.channelTab.slice(6):'';
     const selected=keys.includes(mixerState.channelGroup)?mixerState.channelGroup:['main','npcs'].includes(mixerState.channelGroup) || legacySpeaker?'cast':mixerState.channelTab?'scene':'cast';
-    mixerState.channelGroup=selected;channelTabs.replaceChildren();
+    mixerState.channelGroup=selected;
     groups.forEach(([key,label],index)=>{
-      const active=key===selected,tabId=`${levelsBody.id}-tab-${key}`;
-      const tab=doc.createElement('button');tab.type='button';tab.className='cm-channel-tab';tab.id=tabId;tab.dataset.channelKey=key;tab.setAttribute('role','tab');tab.setAttribute('aria-label',label);tab.setAttribute('aria-controls',channelsRoot.id);tab.setAttribute('aria-selected',String(active));tab.tabIndex=active?0:-1;tab.textContent=label;
-      const select=next=>{mixerState.channelGroup=keys[next];levelsBody.scrollTop=0;channelsRoot.scrollTop=0;renderMixer();void persistMixer();};tab.onclick=()=>select(index);
-      tab.onkeydown=event=>{const next=event.key==='ArrowRight'?(index+1)%groups.length:event.key==='ArrowLeft'?(index+groups.length-1)%groups.length:event.key==='Home'?0:event.key==='End'?groups.length-1:null;if(next===null)return;event.preventDefault();select(next);channelTabs.children[next]?.focus({preventScroll:true});};
-      if(active)channelsRoot.setAttribute('aria-labelledby',tabId);
-      channelTabs.append(tab);
+      const tabId=`${levelsBody.id}-tab-${key}`;let tab=mixerTabs.get(key);
+      if(!tab){
+        tab=doc.createElement('button');tab.type='button';tab.className='cm-channel-tab';tab.id=tabId;tab.dataset.channelKey=key;tab.setAttribute('role','tab');tab.setAttribute('aria-label',label);tab.setAttribute('aria-controls',channelsRoot.id);tab.textContent=label;
+        const select=next=>{mixerState.channelGroup=keys[next];levelsBody.scrollTop=0;channelsRoot.scrollTop=0;renderMixer();void persistMixer();};tab.onclick=()=>select(index);
+        tab.onkeydown=event=>{const next=event.key==='ArrowRight'?(index+1)%groups.length:event.key==='ArrowLeft'?(index+groups.length-1)%groups.length:event.key==='Home'?0:event.key==='End'?groups.length-1:null;if(next===null)return;event.preventDefault();select(next);channelTabs.children[next]?.focus({preventScroll:true});};
+        mixerTabs.set(key,tab);channelTabs.append(tab);
+      }
+      const active=key===selected;setAttr(tab,'aria-selected',String(active));if(tab.tabIndex!==(active?0:-1))tab.tabIndex=active?0:-1;
+      if(active)setAttr(channelsRoot,'aria-labelledby',tabId);
     });
-    for(const row of rows)row.hidden=row.dataset.channelGroup!==selected;
-    const visibleRows=rows.filter(row=>!row.hidden);
-    if(!visibleRows.length){const empty=doc.createElement('p');empty.className='cm-empty';empty.textContent='Plan the latest reply to see its voices.';channelsRoot.append(empty);}
-    channelCount.textContent=String(visibleRows.length);legend.hidden=selected==='scene' || !visibleRows.length;
+    let visible=0;
+    for(const {row} of mixerRows){const hidden=row.dataset.channelGroup!==selected;if(row.hidden!==hidden)row.hidden=hidden;if(!hidden)visible++;}
+    if(!visible){if(!mixerEmpty){mixerEmpty=doc.createElement('p');mixerEmpty.className='cm-empty';mixerEmpty.textContent='Plan the latest reply to see its voices.';}if(channelsRoot.lastChild!==mixerEmpty)channelsRoot.append(mixerEmpty);}else mixerEmpty?.remove();
+    if(channelCount.textContent!==String(visible))channelCount.textContent=String(visible);legend.hidden=selected==='scene' || !visible;
     paintSpeakerSpeeds();positionMixer();
-    if(focusTabKey)[...channelTabs.children].find(tab=>tab.dataset.channelKey===focusTabKey)?.focus({preventScroll:true});
-    channelsRoot.scrollTop=scrollTop;if(focusLabel)[...channelsRoot.querySelectorAll('[aria-label]')].find(node=>node.getAttribute('aria-label')===focusLabel)?.focus({preventScroll:true});
+    // Rows persist, so focus survives unless a rebuild dropped it.
+    if(focusTabKey && !channelTabs.contains(doc.activeElement))mixerTabs.get(focusTabKey)?.focus({preventScroll:true});
+    if(channelsRoot.scrollTop!==scrollTop)channelsRoot.scrollTop=scrollTop;
+    if(focusLabel && !channelsRoot.contains(doc.activeElement))[...channelsRoot.querySelectorAll('[aria-label]')].find(node=>node.getAttribute('aria-label')===focusLabel)?.focus({preventScroll:true});
   }
   function updateNextControls(){
     const available=Boolean(advancePlayback && skipAudio && activePlayback?.chatId===chatId);
@@ -7700,7 +7740,7 @@ export async function setup(ctx) {
     const item=track?.items?.[track.index];currentGroupNames=item?.unison?item.unison.map(member=>member.speaker):item?.dialogue?item.turns.map(turn=>turn.speaker):[];
     const groupLevels=currentGroupNames.map(name=>mixerVolume(1,name,mixerState.channels));
     currentGroupLevel=item?.unison?1:groupLevels.length?(groupLevels.every(level=>level===groupLevels[0])?groupLevels[0]:item.groupLevel ?? 1):null;
-    renderMixer();applyVolume();
+    renderPlaybackState();applyVolume();
     const AudioContextClass=globalThis.AudioContext || globalThis.webkitAudioContext;
     let mediaSource, gain, stopFollowing, gapHold=null;
     // Speed applies to spoken blocks only. Sound effects, ambience and previews play at normal speed.
@@ -7762,7 +7802,7 @@ export async function setup(ctx) {
       // point; only Stop, pause and errors need the exact position here.
       if(activePlayback===position && position && !ended)savePosition(audio.currentTime || 0);
       endGap();stopFollowing?.();audio.onloadedmetadata=null;audio.ontimeupdate=null;audio.ondurationchange=null;mediaSource?.disconnect();gain?.disconnect();
-      audio.onplay=audio.onpause=null;audio.pause();if(currentAudio===audio){currentAudio=null;currentAudioSpeech=false;currentSpeedSpeaker='';skipAudio=null;currentGain=null;currentNormalize=1;audioReady=false;currentSpeaker='';currentGroupLevel=null;currentGroupNames=[];renderMixer();}syncPlayedAudio();
+      audio.onplay=audio.onpause=null;audio.pause();if(currentAudio===audio){currentAudio=null;currentAudioSpeech=false;currentSpeedSpeaker='';skipAudio=null;currentGain=null;currentNormalize=1;audioReady=false;currentSpeaker='';currentGroupLevel=null;currentGroupNames=[];renderPlaybackState();}syncPlayedAudio();
       URL.revokeObjectURL(url);if(objectUrl===url)objectUrl=null;
     }
   }

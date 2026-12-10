@@ -1644,6 +1644,21 @@ test('mixer plans silently, plays the latest reply, filters voices by plan and r
  }finally{await h.close();}
 });
 
+test('mixer keeps its rows and sliders across clip changes and updates only what changed',async()=>{
+ const h=await harness();try{
+  const mixer=document.querySelector('[data-choir-mixer]'),row=name=>mixer.querySelector(`.cm-channel[data-speaker="${name}"]`),current=()=>[...mixer.querySelectorAll('.cm-channel[aria-current="true"]')].map(node=>node.dataset.speaker);
+  await h.plan();const rows=[...mixer.querySelectorAll('.cm-channel')],tabs=[...mixer.querySelectorAll('.cm-channel-tab')],slider=mixer.querySelector('[aria-label="Mira volume"]');
+  assert.deepEqual(rows.map(node=>node.dataset.speaker),['Narrator','Mira','Guard','SFX','Ambience','Music']);assert.deepEqual(current(),[]);assert.equal(mixer.querySelector('.cm-speaker').textContent,'Ready to play');
+  h.state.blockAudio=true;h.$('play').click();await until(()=>h.audios[0]?.paused===false);
+  assert.deepEqual(current(),['Narrator']);assert.equal(mixer.querySelector('.cm-speaker').textContent,'Speaking: Narrator');
+  h.state.blockAudio=false;h.audios[0].onended();await until(()=>h.$('status').textContent.includes('Playback finished'));
+  assert.deepEqual(current(),[]);assert.equal(mixer.querySelector('.cm-speaker').textContent,'Ready to play');
+  assert.ok([...mixer.querySelectorAll('.cm-channel')].every((node,index)=>node===rows[index]));assert.ok([...mixer.querySelectorAll('.cm-channel-tab')].every((node,index)=>node===tabs[index]));assert.equal(mixer.querySelector('[aria-label="Mira volume"]'),slider);
+  const silent=mixer.querySelector('[aria-label="Mira silent"]');silent.click();assert.equal(mixer.querySelector('[aria-label="Mira silent"]'),silent);assert.equal(silent.getAttribute('aria-pressed'),'true');assert.equal(row('Mira'),rows[1]);
+  mixer.querySelector('.cm-channel-tab[data-channel-key="scene"]').click();assert.deepEqual(rows.filter(node=>!node.hidden).map(node=>node.dataset.speaker),['SFX','Ambience','Music']);assert.equal(mixer.querySelector('[aria-label="Mira volume"]'),slider);
+ }finally{await h.close();}
+});
+
 test('SFX can be reenabled before its cue, and disabling cached effects preserves pause',async()=>{
  const h=await harness();try{
   await configureFoley(h);h.message.content='She listened; the page snapped under her thumb.';h.$('prefetch').value='1';await h.plan();h.state.delay=50;h.state.blockAudio=true;h.$('play').click();
