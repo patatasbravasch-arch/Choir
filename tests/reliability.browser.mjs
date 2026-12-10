@@ -4127,12 +4127,14 @@ test('invalid TTS chunk edits never overwrite saved settings and valid boundarie
  }finally{await h.close();}
 });
 
+// Kinds of the clips Choir played, in play order. Upcoming clips are loaded early, so blob creation order is not play order.
+const playedKinds=async h=>(await Promise.all(h.audios.map(audio=>h.urlBlobs.get(audio.src)).filter(Boolean).map(blob=>blob.text()))).map(text=>text==='FREESOUND_PREVIEW'?'sfx':'speech');
 test('several LLM sound effects in one passage play in story order between complete clauses',async()=>{
  const h=await harness();try{
   await configureFoley(h);h.message.content='The page snapped; the glass shattered on the floor.';
   await h.plan();await h.play();
   assert.deepEqual(h.requests.filter(request=>request.action==='freesound').map(request=>request.input.query),['page turn','glass shatter']);
-  const order=(await Promise.all(h.audioBlobs.map(blob=>blob.text()))).map(text=>text==='FREESOUND_PREVIEW'?'sfx':'speech');
+  const order=await playedKinds(h);
   assert.deepEqual(order,['sfx','speech','sfx','speech']);
   assert.deepEqual(h.synthesis.map(request=>request.text),['The page snapped;','the glass shattered on the floor.']);
  }finally{await h.close();}
@@ -4146,7 +4148,7 @@ test('SFX preserves action groups in normal, grouped and Cue playback with no ex
    h.state.soundCues={cues:[{segment:0,trigger,query:'plate clink'}],ambience:[],music:[]};
    const expected=trigger.startsWith('and')?['Once she took the bite, Kellin set the plate back on the walnut edge','and slid his hand across the table.']:['Once she took the bite,','Kellin set the plate back on the walnut edge and slid his hand across the table.'];
    await h.plan();await h.play();assert.deepEqual(h.synthesis.map(request=>request.text),expected);
-   assert.deepEqual((await Promise.all(h.audioBlobs.map(blob=>blob.text()))).map(text=>text==='FREESOUND_PREVIEW'?'sfx':'speech'),['speech','sfx','speech']);
+   assert.deepEqual(await playedKinds(h),['speech','sfx','speech']);
    const generated=h.synthesis.length,planned=h.requests.length;await h.reload();await h.play();assert.equal(h.synthesis.length,generated);assert.equal(h.requests.length,planned);
    await globalThis.__CHOIR_API__.playParagraph({text:sfxSentence});assert.deepEqual(h.synthesis.slice(generated).map(request=>request.text),expected);
   }finally{await h.close();}
