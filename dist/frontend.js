@@ -1676,47 +1676,65 @@ export async function setup(ctx) {
     if(audioNamespaceError)throw new Error(`Audio storage settings could not be loaded: ${audioNamespaceError.message}`);
     if(!globalThis.indexedDB)throw new Error('Device audio storage is unavailable in this browser.');
     if(!audioDatabase)audioDatabase=new Promise((resolve,reject)=>{
-      const request=indexedDB.open('choir-recordings',1);
-      request.onupgradeneeded=()=>request.result.createObjectStore('recordings');
-      request.onsuccess=()=>resolve(request.result);
+      const request=indexedDB.open('choir-recordings',2);
+      request.onupgradeneeded=event=>{
+        const store=event.oldVersion<1?request.result.createObjectStore('recordings'):request.transaction.objectStore('recordings');
+        // Only expiring recordings carry a numeric expiresAt, so the index skips the rest.
+        if(!store.indexNames.contains('expiresAt'))store.createIndex('expiresAt','expiresAt');
+      };
+      request.onsuccess=()=>{const db=request.result;db.onversionchange=()=>{db.close();audioDatabase=null;};resolve(db);};
       request.onerror=()=>reject(request.error);
       request.onblocked=()=>reject(new Error('Close other Lumiverse tabs to enable recording storage.'));
     });
     const db=await audioDatabase;
-    return new Promise((resolve,reject)=>{
-      const transaction=db.transaction('recordings','readwrite');
-      const store=transaction.objectStore('recordings');
-      let result;
-      if(!['policy','prune','deleteChat'].includes(operation)){
-        const request=operation==='put'?store.put(value,key):operation==='delete'?store.delete(key):store.get(key);
-        request.onsuccess=()=>{result=request.result;if(operation==='get' && result?.expiresAt!=null && result.expiresAt<=Date.now()){store.delete(key);result=undefined;}};
-        transaction.oncomplete=()=>{if(operation==='put')sessionAudio.delete(key);resolve(result);};transaction.onerror=()=>reject(transaction.error);transaction.onabort=()=>reject(transaction.error || new Error('Recording storage failed.'));return;
-      }
-      const cursorRequest=store.openCursor();
-      cursorRequest.onsuccess=()=>{
-        const cursor=cursorRequest.result;
-        if(cursor) {
-          let identity;try{identity=JSON.parse(cursor.key);}catch{}
-          if(identity?.[0]===audioNamespace) {
-            const record=cursor.value;
-            if(operation==='deleteChat' && identity[1]===JSON.parse(key)[1])cursor.delete();
-            else if(operation==='policy' && identity[1]===JSON.parse(key)[1]) {
-              record.createdAt ??= Date.now();
-              record.expiresAt=value.retention==='forever'?null:record.createdAt+Number(value.retention)*86400000;
-              if(value.retention==='session' || (record.expiresAt!==null && record.expiresAt<=Date.now()))cursor.delete();
-              else cursor.update(record);
-            } else if(record.expiresAt!=null && record.expiresAt<=Date.now())cursor.delete();
-          }
-          cursor.continue();return;
-        }
-        if(operation==='policy' || operation==='prune' || operation==='deleteChat')return;
-        const request=operation==='put'?store.put(value,key):operation==='delete'?store.delete(key):store.get(key);
-        request.onsuccess=()=>{result=request.result;};
-      };
-      transaction.oncomplete=()=>resolve(result);
+    const transact=(mode,body)=>new Promise((resolve,reject)=>{
+      const transaction=db.transaction('recordings',mode);
+      const out={};body(transaction.objectStore('recordings'),out);
+      transaction.oncomplete=()=>resolve(out.result);
       transaction.onerror=()=>reject(transaction.error);
       transaction.onabort=()=>reject(transaction.error || new Error('Recording storage failed.'));
     });
+    // Keys are JSON [namespace,chat,message], so one chat's recordings share a string prefix.
+    const chatRange=()=>{const prefix=`${JSON.stringify(JSON.parse(key).slice(0,2)).slice(0,-1)},`;return IDBKeyRange.bound(prefix,`${prefix}￿`);};
+    if(operation==='get'){
+      const record=await transact('readonly',(store,out)=>{const request=store.get(key);request.onsuccess=()=>{out.result=request.result;};});
+      if(record?.expiresAt!=null && record.expiresAt<=Date.now()){void transact('readwrite',store=>store.delete(key)).catch(()=>{});return undefined;}
+      return record;
+    }
+    if(operation==='put'){await transact('readwrite',store=>store.put(value,key));sessionAudio.delete(key);return;}
+    if(operation==='delete')return transact('readwrite',store=>store.delete(key));
+    if(operation==='deleteChat')return transact('readwrite',store=>store.delete(chatRange()));
+    if(operation==='policy')return transact('readwrite',store=>{
+      const cursorRequest=store.openCursor(chatRange());
+      cursorRequest.onsuccess=()=>{
+        const cursor=cursorRequest.result;if(!cursor)return;
+        const record=cursor.value;
+        record.createdAt ??= Date.now();
+        record.expiresAt=value.retention==='forever' || value.retention==='session'?null:record.createdAt+Number(value.retention)*86400000;
+        if(value.retention==='session' || (record.expiresAt!==null && record.expiresAt<=Date.now()))cursor.delete();
+        else cursor.update(record);
+        cursor.continue();
+      };
+    });
+    if(operation==='prune'){
+      // Find expired keys through the index without loading any audio, then delete only those.
+      const now=Date.now(),prefix=`${JSON.stringify([audioNamespace]).slice(0,-1)},`;
+      const expired=await transact('readonly',(store,out)=>{
+        out.result=[];const request=store.index('expiresAt').openKeyCursor(IDBKeyRange.upperBound(now));
+        request.onsuccess=()=>{const cursor=request.result;if(!cursor)return;if(typeof cursor.primaryKey==='string' && cursor.primaryKey.startsWith(prefix))out.result.push(cursor.primaryKey);cursor.continue();};
+      });
+      if(expired.length)await transact('readwrite',store=>{for(const expiredKey of expired)store.delete(expiredKey);});
+      return;
+    }
+    throw new Error(`Unknown recording operation: ${operation}`);
+  }
+  // Expired audio is removed in the background so it never delays loading a chat.
+  let pruneScheduled=false;
+  function schedulePrune(){
+    if(pruneScheduled)return;pruneScheduled=true;
+    const runPrune=()=>{pruneScheduled=false;if(!disposed)void recordingStore('prune').catch(()=>{});};
+    if(typeof globalThis.requestIdleCallback==='function')globalThis.requestIdleCallback(runPrune,{timeout:10000});
+    else setTimeout(runPrune,2000);
   }
   const recordingKey=(chat,message)=>JSON.stringify([audioNamespace,chat,message]);
   const unsubs = [];
@@ -1782,7 +1800,7 @@ export async function setup(ctx) {
   const masterLabel=document.createElement('div');masterLabel.className='cm-master';masterLabel.textContent='Master';
   const masterReadout=document.createElement('span');masterReadout.className='cm-percent';masterReadout.setAttribute('aria-hidden','true');const masterVolume=makeMixerVolume('Master',mixerState.master,masterReadout,value=>{mixerState.master=value;applyVolume();});masterLabel.append(masterVolume,masterReadout);
   const mixerPlay=document.createElement('button');mixerPlay.type='button';mixerPlay.dataset.choirAction='playback';
-  mixerPlay.onclick=()=>{if(currentAudio){if(currentAudio.paused){currentAudio.play().then(updateTransport).catch(e=>status(e.message,true));pauseBeds(false);}else{currentAudio.pause();pauseBeds(true);updateTransport();}}else if(!busy && !controller){mixerPlay.disabled=true;status('Loading playback…');run(async()=>{const latest=latestReply();if(!latest)throw new Error('No assistant reply in the active chat.');if(plan && planSource?.chatId===chatId && planSource.messageId===latest.id && sameSpeech(planSource.content,ctx.messages.getContent(latest.id)))await play({resume:true});else await playMessage(latest.id);});}};
+  mixerPlay.onclick=()=>{if(currentAudio){if(currentAudio.paused){currentAudio.play().then(updateTransport).catch(e=>status(e.message,true));pauseBeds(false);}else{currentAudio.pause();if(activePlayback)savePosition(currentAudio.currentTime || 0);pauseBeds(true);updateTransport();}}else if(!busy && !controller){mixerPlay.disabled=true;status('Loading playback…');run(async()=>{const latest=latestReply();if(!latest)throw new Error('No assistant reply in the active chat.');if(plan && planSource?.chatId===chatId && planSource.messageId===latest.id && sameSpeech(planSource.content,ctx.messages.getContent(latest.id)))await play({resume:true});else await playMessage(latest.id);});}};
   const mixerPlanLatest=document.createElement('button');mixerPlanLatest.type='button';mixerPlanLatest.dataset.choirAction='plan-latest';mixerPlanLatest.innerHTML=ICON_PLAN;mixerPlanLatest.title='Plan latest reply without starting audio';mixerPlanLatest.setAttribute('aria-label','Plan latest reply');mixerPlanLatest.onclick=()=>run(planLatest);
   const mixerNext=document.createElement('button');mixerNext.type='button';mixerNext.innerHTML=ICON_NEXT;mixerNext.title='Next spoken block';mixerNext.setAttribute('aria-label','Next spoken block');mixerNext.disabled=true;mixerNext.onclick=()=>advancePlayback?.();
   const mixerPrevious=document.createElement('button');mixerPrevious.type='button';mixerPrevious.innerHTML=ICON_PREVIOUS;mixerPrevious.title='Previous spoken block';mixerPrevious.setAttribute('aria-label','Previous spoken block');mixerPrevious.disabled=true;mixerPrevious.onclick=()=>advancePlayback?.(-1);
@@ -2347,7 +2365,7 @@ export async function setup(ctx) {
   root.addEventListener('change',event=>{if(event.target.hasAttribute('data-choir-persist'))autoSaveEvent(event);});
   const docRoot=root?.ownerDocument || (typeof document!=='undefined'?document:null);
   const viewRoot=docRoot?.defaultView || (typeof window!=='undefined'?window:null);
-  const saveOnLeave=()=>{void flushSettings().catch(()=>{});void persistMixer();};
+  const saveOnLeave=()=>{void flushSettings().catch(()=>{});void persistMixer();if(activePlayback && currentAudio)savePosition(currentAudio.currentTime || 0);};
   viewRoot?.addEventListener('pagehide',saveOnLeave);
   const saveOnHidden=()=>{if(docRoot?.visibilityState==='hidden')saveOnLeave();};docRoot?.addEventListener('visibilitychange',saveOnHidden);
   unsubs.push(()=>{root.removeEventListener('input',autoSaveEvent);root.removeEventListener('change',autoSaveEvent);viewRoot?.removeEventListener('pagehide',saveOnLeave);docRoot?.removeEventListener('visibilitychange',saveOnHidden);clearTimeout(autosaveTimer);});
@@ -3189,8 +3207,7 @@ export async function setup(ctx) {
     retentionPolicies.set(id,config.retention);
     if(saved && !saved.connectionMode)config.connectionMode='several';
     if(saved?.jevApiKey){await persistConfig(id,config);if(disposed || version!==loadVersion)return;}
-    await recordingStore('prune').catch(()=>{});
-    if(disposed || version!==loadVersion)return;
+    schedulePrune();
     if(!saved && !legacyCast && capturedDefaults)config=withDefaultSetup(config,capturedDefaults);
     const repairCast=!config.fixed.some(actor=>normalizeName(actor.speaker)==='narrator');
     if(repairCast){
@@ -3775,8 +3792,7 @@ export async function setup(ctx) {
     }
     const seek=()=>{if(offset>0 && Number.isFinite(audio.duration))audio.currentTime=Math.min(offset,Math.max(0,audio.duration-0.05));updateSeekControls();};
     audio.onloadedmetadata=seek;seek();
-    let lastSaved=0;
-    audio.ontimeupdate=()=>{updateSeekControls();if(activePlayback && Date.now()-lastSaved>1000){lastSaved=Date.now();savePosition(audio.currentTime);}};
+    audio.ontimeupdate=updateSeekControls;
     audio.ondurationchange=updateSeekControls;
       if(signal.aborted)throw abortError();
       await new Promise((resolve,reject)=>{

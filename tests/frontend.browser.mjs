@@ -6,6 +6,8 @@ import {validatePlan,speechSourceUnits} from '../src/core.js';
 import {setup} from '../dist/frontend.js';
 const require=process.env.CHOIR_TEST_MODULES?createRequire(path.join(process.env.CHOIR_TEST_MODULES,'package.json')):createRequire(import.meta.url);
 const {JSDOM}=require('jsdom');
+// Browsers expose IDBKeyRange globally; fake-indexeddb only exports it.
+globalThis.IDBKeyRange??=require('fake-indexeddb').IDBKeyRange;
 const tick=()=>new Promise(r=>setTimeout(r,15));
 const until=async predicate=>{for(let i=0;i<100;i++){if(predicate())return;await tick();}throw new Error('UI did not reach the expected state.');};
 

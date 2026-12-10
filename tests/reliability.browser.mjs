@@ -2,7 +2,9 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {JSDOM} from 'jsdom';
-import {IDBFactory} from 'fake-indexeddb';
+import {IDBFactory,IDBKeyRange} from 'fake-indexeddb';
+// Browsers expose IDBKeyRange globally; fake-indexeddb only exports it.
+globalThis.IDBKeyRange??=IDBKeyRange;
 import {setup} from '../dist/frontend.js';
 import {validatePlan,speechSourceUnits,planningSections,transcriptFromMessage} from '../src/core.js';
 import {speechPanel} from './fixtures/speech-panel.mjs';
@@ -453,7 +455,7 @@ test('phone widget filtering invalidates an older saved plan and recording befor
   // Simulate a plan saved by a version that unwrapped the original widget.
   for(const [key,saved] of h.store)if(key.startsWith('plan:'))saved.content=h.message.content;
   await new Promise((resolve,reject)=>{
-    const open=indexedDB.open('choir-recordings',1);open.onerror=()=>reject(open.error);
+    const open=indexedDB.open('choir-recordings');open.onerror=()=>reject(open.error);
     open.onsuccess=()=>{
       const db=open.result,transaction=db.transaction('recordings','readwrite'),request=transaction.objectStore('recordings').openCursor();
       request.onsuccess=()=>{const cursor=request.result;if(cursor){cursor.update({...cursor.value,content:h.message.content});cursor.continue();}};
@@ -2715,7 +2717,7 @@ test('Replay rebuilds legacy SFX cuts from saved attribution and retains the eff
  const h=await harness();try{
   await configureFoley(h);h.message.content=sfxSentence;h.state.soundCues={cues:[{segment:0,trigger:'set the plate',query:'plate clink'}],ambience:[],music:[]};
   await h.plan();await h.play();const generated=h.synthesis.length,planned=h.requests.filter(request=>request.action==='plan' || request.action==='sfx').length;
-  const database=await new Promise((resolve,reject)=>{const request=indexedDB.open('choir-recordings',1);request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+  const database=await new Promise((resolve,reject)=>{const request=indexedDB.open('choir-recordings');request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
   await new Promise((resolve,reject)=>{
    const transaction=database.transaction('recordings','readwrite'),request=transaction.objectStore('recordings').openCursor();
    request.onsuccess=()=>{const cursor=request.result;if(!cursor)return;const saved=cursor.value,cut=sfxSentence.indexOf('set the plate');
@@ -2824,4 +2826,32 @@ test('read-along and Follow narration are inert without the CSS Custom Highlight
     await until(()=>h.store.get('settings:global')?.followNarration===true);await h.reload();
     assert.equal(h.$('followNarration').checked,true);
   }finally{await h.close();}
+});
+
+test('expired audio is pruned in the background through the expiry index and fresh audio survives',async()=>{
+ const h=await harness();try{
+  await h.plan();await h.play();
+  const open=()=>new Promise((resolve,reject)=>{const request=indexedDB.open('choir-recordings');request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+  const all=async()=>{const db=await open();try{return await new Promise((resolve,reject)=>{const request=db.transaction('recordings').objectStore('recordings').getAllKeys();request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});}finally{db.close();}};
+  const [kept]=await all();assert.ok(kept);
+  const db=await open();assert.ok(db.transaction('recordings').objectStore('recordings').indexNames.contains('expiresAt'));
+  const stale=JSON.stringify([...JSON.parse(kept).slice(0,2),'old-message']),other=JSON.stringify(['other-namespace','chat-a','old-message']);
+  await new Promise((resolve,reject)=>{const transaction=db.transaction('recordings','readwrite'),store=transaction.objectStore('recordings');
+   store.put({createdAt:1,expiresAt:2,blobs:[]},stale);store.put({createdAt:1,expiresAt:2,blobs:[]},other);transaction.oncomplete=resolve;transaction.onerror=()=>reject(transaction.error);});
+  db.close();
+  await h.reload();assert.equal((await all()).length,3);
+  await new Promise(resolve=>setTimeout(resolve,2300));
+  assert.deepEqual((await all()).sort(),[kept,other].sort());
+ }finally{await h.close();}
+});
+
+test('playback position is saved on pause, not on every time update',async()=>{
+ const h=await harness();try{
+  await h.plan();h.state.blockAudio=true;h.$('play').click();await until(()=>h.audios.at(-1)?.paused===false);
+  const audio=h.audios.at(-1),before=h.store.get('position:chat-a')?.seconds;
+  audio.currentTime=5;audio.ontimeupdate?.();await tick();await new Promise(resolve=>setTimeout(resolve,1100));audio.currentTime=6;audio.ontimeupdate?.();await tick();
+  assert.equal(h.store.get('position:chat-a')?.seconds,before);
+  h.$('pause').click();await tick();assert.equal(h.store.get('position:chat-a').seconds,6);
+  h.state.blockAudio=false;h.$('stop').click();await tick();
+ }finally{await h.close();}
 });
