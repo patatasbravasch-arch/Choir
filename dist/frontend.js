@@ -5881,12 +5881,12 @@ export async function setup(ctx) {
     const chatBaseline=chatBaselines.get(targetChat);
     const localPreferences=preferenceSnapshot(snapshot),baseline=preferenceBaseline;
     const write=()=>withSettingsLock(async()=>{
-      let preferences,retentionChanged=false;
+      let preferences,retentionChanged=false,latestGlobal=null;
       const latestChat=await ctx.settings.get(settingsKey(targetChat));
       const merged=reconcileCastDuplicates(latestChat?mergeSettingsChanges(chatSettingsSnapshot({...defaults(),...latestChat}),chatBaseline,snapshot):snapshot);
       replaceBaseline(snapshot,merged);
       if(inherit){
-        const latest=await ctx.settings.get(GLOBAL_SETTINGS_KEY);
+        const latest=await ctx.settings.get(GLOBAL_SETTINGS_KEY);latestGlobal=latest;
         // A stale tab must not overwrite preferences it never edited, including
         // a Freesound key saved elsewhere. Compare inside the serialized queue
         // so a later edit can also undo an earlier, still-pending save.
@@ -5895,8 +5895,11 @@ export async function setup(ctx) {
         preferences={...localPreferences,...preferenceSnapshot(latest),...changes};
         Object.assign(snapshot,preferences);
       }
-      await ctx.settings.set(settingsKey(targetChat),snapshot);
-      if(inherit){await ctx.settings.set(GLOBAL_SETTINGS_KEY,preferences);
+      // Opening a chat often re-saves settings that did not change; each write makes Lumiverse
+      // re-read its settings, so skip a write whose value is already stored.
+      const unchanged=(stored,value)=>stored!=null && JSON.stringify(stored)===JSON.stringify(value);
+      if(!unchanged(latestChat,snapshot))await ctx.settings.set(settingsKey(targetChat),snapshot);
+      if(inherit){if(!unchanged(latestGlobal,preferences))await ctx.settings.set(GLOBAL_SETTINGS_KEY,preferences);
         Object.assign(baseline,localPreferences);
         // Only a deliberate retention edit changes existing audio. A default
         // inherited from another tab applies to new recordings only.
