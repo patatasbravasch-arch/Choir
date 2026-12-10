@@ -1,5 +1,5 @@
 // Reuse the same offline pictures in the wizard and docs. Freesound website
-// captures are lossless screenshots; Choir and Fish panels are illustrations.
+// captures are screenshots; Choir and Fish panels are illustrations.
 const GUIDE_SCREENSHOTS = {
   account: { picture: 'assets/guides/freesound-token-instructions.webp', pictureFile: 'freesound-token-instructions.webp', width: 840, height: 408 },
   application: { picture: 'assets/guides/freesound-api-application.webp', pictureFile: 'freesound-api-application.webp', width: 766, height: 1020 },
