@@ -4757,6 +4757,40 @@ export async function setup(ctx) {
       {speaker:'Character',voice:'',style:''} ]});
   const withoutSecrets=c=>({...c,jevApiKey:''});
   const planKey=async(chat,message)=>`plan:${await sha256Hex(JSON.stringify([chat,message]))}`;
+  // Saved plans are files in the backend's user storage, read when a message needs one. They used
+  // to be one settings row per planned message, and Lumiverse loads every row at start-up; a row
+  // still there moves to a file the first time it is read. An older backend, or a host without
+  // user storage, keeps using settings: the backend's ping says whether it keeps plan files.
+  const PLAN_RPC_MS=8000,PLAN_CACHE_KEPT=200,PLAN_CACHE_MS=60000,planCache=new Map();let planFiles=null,planEdits=0;
+  // A backend that does not answer yet is asked again after a while; settings serve meanwhile.
+  const planFilesOn=()=>planFiles ??= rpc('ping',{},undefined,3000).then(reply=>reply?.planFiles===true,()=>{setTimeout(()=>{planFiles=null;},30000).unref?.();return false;});
+  // A short-lived copy spares the footers' repeated lookups; another tab's new plan shows within a minute.
+  const rememberPlan=(key,value)=>{planCache.delete(key);if(value==null)return;planCache.set(key,{value,at:Date.now()});if(planCache.size>PLAN_CACHE_KEPT)planCache.delete(planCache.keys().next().value);};
+  const planFilesMissing=error=>{if(/Unknown Choir action|Saved plan storage is unavailable/.test(String(error?.message || error)))planFiles=Promise.resolve(false);};
+  const dropPlanRow=key=>{if(typeof ctx.settings.remove==='function')void Promise.resolve().then(()=>ctx.settings.remove(key)).catch(()=>{});};
+  async function readSavedPlan(chat,message){
+    const key=await planKey(chat,message),edits=planEdits,files=await planFilesOn();
+    const cached=files && planCache.get(key);if(cached && Date.now()-cached.at<PLAN_CACHE_MS)return cached.value;
+    let value=null,filed=false;
+    if(files){try{value=(await rpc('planGet',{key},undefined,PLAN_RPC_MS))?.value ?? null;filed=true;}catch(error){planFilesMissing(error);}}
+    if(value==null){
+      value=await ctx.settings.get(key) ?? null;
+      if(value!=null && filed && planEdits===edits)void rpc('planSet',{key,value},undefined,PLAN_RPC_MS).then(()=>dropPlanRow(key),planFilesMissing);
+    }
+    if(filed && planEdits===edits)rememberPlan(key,value);
+    return value;
+  }
+  async function writeSavedPlan(chat,message,value){
+    const key=await planKey(chat,message),edit=++planEdits;planCache.delete(key);
+    // A failed file write is reported rather than saved to settings: an older file would hide that row.
+    if(await planFilesOn()){try{await rpc('planSet',{key,value},undefined,PLAN_RPC_MS);if(planEdits===edit)rememberPlan(key,value);dropPlanRow(key);return;}catch(error){planFilesMissing(error);if(await planFilesOn())throw error;}}
+    await ctx.settings.set(key,value);
+  }
+  async function removeSavedPlan(chat,message){
+    const key=await planKey(chat,message);planEdits++;rememberPlan(key,null);
+    if(await planFilesOn())await rpc('planRemove',{key},undefined,PLAN_RPC_MS).catch(planFilesMissing);
+    dropPlanRow(key);
+  }
   let readAlongStop=null,followContainer=null,followPaused=false,followGroup=null,followRange=null,followWord=false;
   const followResume=document.createElement('button');followResume.type='button';followResume.className='choir-follow-resume';followResume.hidden=true;
   document.body.append(followResume);unsubs.push(()=>followResume.remove());
@@ -7095,11 +7129,11 @@ export async function setup(ctx) {
     const saved={...source,attribution:attributionPlan(currentPlan,cast),warning:currentPlan.warning || ''};
     if(source===planSource && currentPlan===plan)planAttribution=saved.attribution;
     await ctx.settings.set(`activeplan:${source.chatId}`,source.messageId);
-    await ctx.settings.set(await planKey(source.chatId,source.messageId),saved);
+    await writeSavedPlan(source.chatId,source.messageId,saved);
   }
   async function restoreSavedPlan(messageId,renderRows=true){
     const targetChat=chatId,version=loadVersion,token=revision;
-    const saved=await ctx.settings.get(await planKey(targetChat,messageId));
+    const saved=await readSavedPlan(targetChat,messageId);
     if(disposed || targetChat!==chatId || version!==loadVersion || token!==revision)return false;
     if(pendingCardAnalysis() && !noteCoversKnownCast(ctx.messages.getContent(messageId)) || !saved || mergedCardRecording(saved) || !sameSpeech(saved.content,ctx.messages.getContent(messageId)) || !await recordingMatchesTranscript(saved,saved.content))return false;
     if(disposed || targetChat!==chatId || version!==loadVersion || token!==revision)return false;
@@ -7124,7 +7158,7 @@ export async function setup(ctx) {
     $('latestNotice').hidden=!current;
     if(current || !latest || !targetChat)return;
     void (async()=>{
-      const saved=await ctx.settings.get(await planKey(targetChat,latest.id));
+      const saved=await readSavedPlan(targetChat,latest.id);
       const matches=saved && sameSpeech(saved.content,content) && saved.attribution?.segments?.length && await recordingMatchesTranscript(saved,content);
       if(!disposed && version===latestNoticeVersion && targetChat===chatId && sameSpeech(ctx.messages.getContent(latest.id),content))$('latestNotice').hidden=!matches;
     })().catch(()=>{});
@@ -8705,7 +8739,7 @@ export async function setup(ctx) {
     let source,segments,cachedAttribution;
     if(planSource?.chatId===targetChat && planSource.messageId===entry.messageId && sameSpeech(planSource.content,content)){source=planSource;segments=plan.segments;}
     else {
-      const saved=await ctx.settings.get(await planKey(targetChat,entry.messageId)).catch(()=>null);
+      const saved=await readSavedPlan(targetChat,entry.messageId).catch(()=>null);
       if(saved && sameSpeech(saved.content,content) && await recordingMatchesTranscript(saved,content)){
         source=saved;cachedAttribution=saved.attribution;segments=cachedAttribution?.segments;
       }
@@ -9281,8 +9315,8 @@ export async function setup(ctx) {
       }
       // A deleted message's saved plan is no longer reachable; Lumiverse loads every stored row at
       // start-up, so leaving it would grow that load with every deleted reply.
-      if(event==='MESSAGE_DELETED' && id && chatId && typeof ctx.settings.remove==='function'){
-        const targetChat=chatId;void planKey(targetChat,id).then(key=>ctx.settings.remove(key)).catch(()=>{});
+      if(event==='MESSAGE_DELETED' && id && chatId){
+        const targetChat=chatId;void removeSavedPlan(targetChat,id).catch(()=>{});
       }
       // Its audio too: a recording can hold a whole played mix, and nothing can reach it once the
       // message is gone, so it would fill a phone's storage until retention expired it, or never.

@@ -3426,6 +3426,7 @@ const injectContexts = new Map(), injectUsers = new Map(), INJECT_KEPT = 500;
 const remember = (map, key, value, kept = INJECT_KEPT) => { map.delete(key); map.set(key, value); if (map.size > kept) map.delete(map.keys().next().value); };
 const injectContextKey=(userId,chatId)=>JSON.stringify([userId || '',chatId]);
 const injectFile = chatId => `inject/${encodeURIComponent(chatId)}.json`;
+const planFile = key => `plans/${key.slice(5)}.json`, PLAN_FILE_MAX = 4 << 20;
 async function loadInjectContext(userId, chatId) {
   if (!chatId) return null;
   const key=injectContextKey(userId,chatId);
@@ -3611,6 +3612,24 @@ spindle.onFrontendMessage((message, userId, frontendSessionId) => {
         try { await spindle.userStorage?.setJson(injectFile(input.chatId), info, userId ? { userId } : {}); } catch {}
       send({ result: { interceptor: typeof spindle.registerInterceptor === 'function', macro: typeof spindle.registerMacro === 'function' } }); return;
     }
+    // Saved plans live as one file each in the user's storage, read only when a message needs one,
+    // instead of one settings row per planned message (the page falls back to settings without this).
+    if (message.action === 'planGet' || message.action === 'planSet' || message.action === 'planRemove') {
+      const storage = spindle.userStorage;
+      if (typeof input.key !== 'string' || !/^plan:[0-9a-f]{64}$/.test(input.key)) throw new Error('Invalid saved plan key.');
+      if (typeof storage?.setJson !== 'function') throw new Error('Saved plan storage is unavailable.');
+      const path = planFile(input.key), options = userId ? { userId } : {};
+      if (message.action === 'planGet') { send({ result: { value: await readStored(path, userId) } }); return; }
+      if (message.action === 'planRemove') {
+        if (typeof storage.delete === 'function') { try { await storage.delete(path, options); } catch {} }
+        else await storage.setJson(path, null, options);
+        send({ result: { removed: true } }); return;
+      }
+      if (!input.value || typeof input.value !== 'object' || Array.isArray(input.value)) throw new Error('Invalid saved plan.');
+      if (JSON.stringify(input.value).length > PLAN_FILE_MAX) throw new Error('Saved plan is too large.');
+      await storage.setJson(path, input.value, options);
+      send({ result: { saved: true } }); return;
+    }
     if (message.action === 'transferPart') {
       const key = identity(userId, frontendSessionId, `transfer:${input.transfer}`), entry = transfers.get(key), index = input.index;
       if (!entry) throw new Error('This reply is no longer available. Try again.');
@@ -3637,7 +3656,7 @@ spindle.onFrontendMessage((message, userId, frontendSessionId) => {
       send({ result: { resent } }); return;
     }
     if (message.action === 'ping') {
-      send({result:{version:"1.1.9-staging.64",ready:true,decisionsAvailable:typeof spindle.decisions?.evaluate==='function'}});return;
+      send({result:{version:"1.1.9-staging.64",ready:true,decisionsAvailable:typeof spindle.decisions?.evaluate==='function',planFiles:typeof spindle.userStorage?.setJson==='function'}});return;
     }
     if(message.action==='cardCast'){
       const card=input.card;
