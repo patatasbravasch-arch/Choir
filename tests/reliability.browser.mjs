@@ -2,11 +2,13 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {JSDOM} from 'jsdom';
-import {IDBFactory,IDBObjectStore} from 'fake-indexeddb';
+import {IDBFactory,IDBObjectStore,IDBKeyRange as FakeIDBKeyRange} from 'fake-indexeddb';
 import {setup} from '../dist/frontend.js';
 import {validatePlan,speechSourceUnits,transcriptFromMessage,stripAudioTags} from '../src/core.js';
 import {speechPanel} from './fixtures/speech-panel.mjs';
 import {phoneWidget} from './fixtures/phone-widget.mjs';
+// Browsers expose IDBKeyRange globally; fake-indexeddb only exports it.
+globalThis.IDBKeyRange??=FakeIDBKeyRange;
 
 test('the default accent reaches narrator and NPC requests, preserves a character accent and reuses cached speech',async()=>{
  const h=await harness();try{
@@ -328,7 +330,7 @@ test('queued preference edits can revert a value while the previous save is pend
 const tick=()=>new Promise(resolve=>setTimeout(resolve,10));
 const until=async(predicate)=>{for(let i=0;i<250;i++){if(predicate())return;await tick();}throw Error('Timed out waiting for regression state');};
 let failIdbOpen=0;
-const openRecordings=()=>new Promise((resolve,reject)=>{const request=globalThis.indexedDB.open('choir-recordings',2);request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+const openRecordings=()=>new Promise((resolve,reject)=>{const request=globalThis.indexedDB.open('choir-recordings');request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
 async function recordings(){
   const database=await openRecordings();
   const rows=await new Promise((resolve,reject)=>{
@@ -356,8 +358,8 @@ async function harness(mixerPreferences,mobile=false){
   };
   globalThis.document=dom.window.document;globalThis.indexedDB=factory;
   const root=document.querySelector('main'),footer=document.querySelector('footer'),toolbar=document.querySelector('[data-choir-toolbar]');
-  const state={active:'chat-a',blockAudio:false,failVoice:null,delay:0,held:false,aborted:0,previewFetches:[],bedFetches:[],previewAborted:0},store=new Map(),requests=[],injectContexts=[],synthesis=[],audios=[],audioBlobs=[],events=new Map(),subscriptions=new Map(),heldPlans=[],toolbarActions=new Map();
-  const createObjectURL=URL.createObjectURL;URL.createObjectURL=blob=>{audioBlobs.push(blob);return createObjectURL(blob);};
+  const state={active:'chat-a',blockAudio:false,failVoice:null,delay:0,held:false,aborted:0,previewFetches:[],bedFetches:[],previewAborted:0},store=new Map(),requests=[],injectContexts=[],synthesis=[],audios=[],urlBlobs=new Map(),audioBlobs=[],events=new Map(),subscriptions=new Map(),heldPlans=[],toolbarActions=new Map();
+  const createObjectURL=URL.createObjectURL;URL.createObjectURL=blob=>{audioBlobs.push(blob);const url=createObjectURL(blob);urlBlobs.set(url,blob);return url;};
   if(mixerPreferences)store.set('ui:mixer',mixerPreferences);
   const message={id:'message-a',index_in_chat:0,content:'At dawn. "Hello." "Wait." The gate closed.',name:'Mira',is_user:false};
   store.set('chat:chat-a',{connection:'a',styleParam:'instructions',chunk:500,concurrency:1,prefetch:0,
@@ -378,6 +380,11 @@ async function harness(mixerPreferences,mobile=false){
     pause(){this.paused=true;}
     removeAttribute(name){delete this[name];}
     load(){this.loads=(this.loads || 0)+1;}
+    // Choir loads upcoming clips early (preload 'auto'); list a player only once Choir starts using it, in play order.
+    get preload(){return this.preloadValue;}
+    set preload(value){this.preloadValue=value;const index=audios.indexOf(this);if(value==='auto' && index>=0){audios.splice(index,1);this.held=true;}}
+    get onended(){return this.endedHandler;}
+    set onended(handler){this.endedHandler=handler;if(handler && this.held){this.held=false;audios.push(this);}}
   }
   globalThis.Audio=FakeAudio;
   const connections=[{id:'a',name:'Narration provider',provider:'openai_tts',model:'model-a'},{id:'b',name:'Character provider',provider:'accent_tts',model:'model-b'}];
@@ -523,7 +530,7 @@ async function harness(mixerPreferences,mobile=false){
   const plan=async()=>{$('latest').click();await tick();await until(()=>!$('latest').disabled && ($('status').textContent.startsWith('Ready:') || $('status').textContent.includes('Saved attribution')));};
   const play=async()=>{footer.querySelector('button').click();await tick();await until(()=>$('status').textContent.includes('Playback finished'));};
   const reload=async()=>{cleanup();cleanup=await setup(ctx);};
-  return {ctx,dom,state,store,requests,injectContexts,synthesis,audios,audioBlobs,message,events,subscriptions,toolbarActions,connections,root,footer,toolbar,$,click,plan,play,reload,async remount(){cleanup=await setup(ctx);},
+  return {ctx,dom,state,store,requests,injectContexts,synthesis,audios,urlBlobs,audioBlobs,message,events,subscriptions,toolbarActions,connections,root,footer,toolbar,$,click,plan,play,reload,async remount(){cleanup=await setup(ctx);},
     setMobile(matches){channelLayout.matches=matches;for(const listener of layoutListeners)listener();},
     emitBackend(message){backend?.(message);},
     releaseHeld(){for(const request of heldPlans.splice(0))backend?.({namespace:'choir',id:request.id,result:{segments:[{speaker:'Narrator',voice:'n',text:request.input.transcript,style:''}]}});},
@@ -585,7 +592,7 @@ test('name pronunciation applies in companion narration and dialogue and updates
 test('name pronunciation updates legacy Replay without seeding stale audio under new cache keys or calling a planner',async()=>{
   const h=await harness();try{
     await elizaFixture(h);await h.plan();await h.play();assert.equal(h.synthesis.length,4);
-    const db=await new Promise((resolve,reject)=>{const request=indexedDB.open('choir-recordings',2);request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+    const db=await new Promise((resolve,reject)=>{const request=indexedDB.open('choir-recordings');request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
     await new Promise((resolve,reject)=>{const transaction=db.transaction('recordings','readwrite'),cursor=transaction.objectStore('recordings').openCursor();cursor.onsuccess=()=>{const row=cursor.result;if(row){const value=row.value;delete value.speechTexts;delete value.passages;row.update(value);row.continue();}};transaction.oncomplete=resolve;transaction.onerror=()=>reject(transaction.error);});db.close();
     await editNamePronunciation(h,'Eh-Lee-Zah');
     [...h.$('messages').querySelectorAll('button')].find(button=>button.textContent==='Replay').click();await until(()=>h.$('status').textContent.includes('Name pronunciation updated'));
@@ -899,7 +906,8 @@ test('autosave hides the manual save button and exposes a working retry only aft
 });
 
 const configureFoley=async(h,key='test-freesound-key')=>{h.$('freesoundApiKey').value=key;h.$('freesoundApiKey').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));await until(()=>h.$('saveState').textContent==='Saved automatically');};
-const playedFoley=async h=>(await Promise.all(h.audioBlobs.map(blob=>blob.text()))).filter(text=>text==='FREESOUND_PREVIEW').length;
+// Counts foley clips loaded into players Choir actually used; a clip loaded early and then discarded does not count.
+const playedFoley=async h=>(await Promise.all(h.audios.map(audio=>h.urlBlobs.get(audio.src)).filter(Boolean).map(blob=>blob.text()))).filter(text=>text==='FREESOUND_PREVIEW').length;
 
 const captureDefault=h=>{h.$('captureDefaults').click();const dialog=()=>document.querySelector('[role="dialog"][aria-label="Set default"]');[...dialog().querySelectorAll('button')].find(button=>button.textContent==='Use current chat settings').click();[...dialog().querySelectorAll('button')].find(button=>button.textContent==='Save default').click();};
 
@@ -1154,7 +1162,7 @@ test('phone widget filtering invalidates an older saved plan and recording befor
   // Simulate a plan saved by a version that unwrapped the original widget.
   for(const [key,saved] of h.store)if(key.startsWith('plan:'))saved.content=h.message.content;
   await new Promise((resolve,reject)=>{
-    const open=indexedDB.open('choir-recordings',2);open.onerror=()=>reject(open.error);
+    const open=indexedDB.open('choir-recordings');open.onerror=()=>reject(open.error);
     open.onsuccess=()=>{
       const db=open.result,transaction=db.transaction('recordings','readwrite'),request=transaction.objectStore('recordings').openCursor();
       request.onsuccess=()=>{const cursor=request.result;if(cursor){cursor.update({...cursor.value,content:h.message.content});cursor.continue();}};
@@ -1644,6 +1652,21 @@ test('mixer plans silently, plays the latest reply, filters voices by plan and r
  }finally{await h.close();}
 });
 
+test('mixer keeps its rows and sliders across clip changes and updates only what changed',async()=>{
+ const h=await harness();try{
+  const mixer=document.querySelector('[data-choir-mixer]'),row=name=>mixer.querySelector(`.cm-channel[data-speaker="${name}"]`),current=()=>[...mixer.querySelectorAll('.cm-channel[aria-current="true"]')].map(node=>node.dataset.speaker);
+  await h.plan();const rows=[...mixer.querySelectorAll('.cm-channel')],tabs=[...mixer.querySelectorAll('.cm-channel-tab')],slider=mixer.querySelector('[aria-label="Mira volume"]');
+  assert.deepEqual(rows.map(node=>node.dataset.speaker),['Narrator','Mira','Guard','SFX','Ambience','Music']);assert.deepEqual(current(),[]);assert.equal(mixer.querySelector('.cm-speaker').textContent,'Ready to play');
+  h.state.blockAudio=true;h.$('play').click();await until(()=>h.audios[0]?.paused===false);
+  assert.deepEqual(current(),['Narrator']);assert.equal(mixer.querySelector('.cm-speaker').textContent,'Speaking: Narrator');
+  h.state.blockAudio=false;h.audios[0].onended();await until(()=>h.$('status').textContent.includes('Playback finished'));
+  assert.deepEqual(current(),[]);assert.equal(mixer.querySelector('.cm-speaker').textContent,'Ready to play');
+  assert.ok([...mixer.querySelectorAll('.cm-channel')].every((node,index)=>node===rows[index]));assert.ok([...mixer.querySelectorAll('.cm-channel-tab')].every((node,index)=>node===tabs[index]));assert.equal(mixer.querySelector('[aria-label="Mira volume"]'),slider);
+  const silent=mixer.querySelector('[aria-label="Mira silent"]');silent.click();assert.equal(mixer.querySelector('[aria-label="Mira silent"]'),silent);assert.equal(silent.getAttribute('aria-pressed'),'true');assert.equal(row('Mira'),rows[1]);
+  mixer.querySelector('.cm-channel-tab[data-channel-key="scene"]').click();assert.deepEqual(rows.filter(node=>!node.hidden).map(node=>node.dataset.speaker),['SFX','Ambience','Music']);assert.equal(mixer.querySelector('[aria-label="Mira volume"]'),slider);
+ }finally{await h.close();}
+});
+
 test('SFX can be reenabled before its cue, and disabling cached effects preserves pause',async()=>{
  const h=await harness();try{
   await configureFoley(h);h.message.content='She listened; the page snapped under her thumb.';h.$('prefetch').value='1';await h.plan();h.state.delay=50;h.state.blockAudio=true;h.$('play').click();
@@ -1708,7 +1731,7 @@ test('Cue fetches real preview blobs, retries failed SFX and honors companion ca
 });
 
 const beds=h=>h.audios.filter(audio=>audio.loop),voices=h=>h.audios.filter(audio=>!audio.loop);
-const bedName=(h,audio)=>h.audioBlobs[h.audios.indexOf(audio)].text();
+const bedName=(h,audio)=>h.urlBlobs.get(audio.src).text();
 const scene='Night fell. Rain drummed on the roof. "Hello." The tavern door swung open. "Wait."';
 const toggle=async(h,name,checked)=>{h.$(name).checked=checked;h.$(name).dispatchEvent(new h.dom.window.Event('change',{bubbles:true}));await until(()=>h.$('saveState').textContent==='Saved automatically');};
 
@@ -1755,7 +1778,7 @@ test('all speaker and SFX controls amplify to 300% without loudness matching whi
    let index=1;
    while(true){
     await until(()=>graphs.length===index+1 && graphs[index].audio.paused===false);
-    if(await h.audioBlobs[h.audios.indexOf(graphs[index].audio)].text()==='FREESOUND_PREVIEW')break;
+    if(await h.urlBlobs.get(graphs[index].audio.src).text()==='FREESOUND_PREVIEW')break;
     assert.equal(graphs[index].gain.gain.value,1.5);graphs[index++].audio.onended();
    }
    const effect=graphs[index];assert.ok(Math.abs(effect.gain.gain.value-0.675)<0.000001);
@@ -3352,7 +3375,9 @@ test('Stop interrupts the final recording-save wait while completed audio still 
     h.$('stop').click();assert.equal(h.$('status').textContent,'Stopped.');
     commits.restore();commits.release();await tick();await tick();
     assert.equal(h.$('status').textContent,'Stopped.');assert.equal(h.synthesis.length,4);
-    const saved=await recordingFor(h.message.content);assert.equal(saved.blobs.filter(Boolean).length,4);
+    // The commit finishes asynchronously; wait for it rather than a fixed number of ticks, which raced under load.
+    let saved=null;for(let i=0;i<250 && (saved=await recordingFor(h.message.content))?.blobs?.filter(Boolean).length!==4;i++)await tick();
+    assert.equal(h.$('status').textContent,'Stopped.');assert.equal(saved?.blobs.filter(Boolean).length,4);
   }finally{commits?.restore();commits?.release();await h.close();}
 });
 
@@ -4104,12 +4129,14 @@ test('invalid TTS chunk edits never overwrite saved settings and valid boundarie
  }finally{await h.close();}
 });
 
+// Kinds of the clips Choir played, in play order. Upcoming clips are loaded early, so blob creation order is not play order.
+const playedKinds=async h=>(await Promise.all(h.audios.map(audio=>h.urlBlobs.get(audio.src)).filter(Boolean).map(blob=>blob.text()))).map(text=>text==='FREESOUND_PREVIEW'?'sfx':'speech');
 test('several LLM sound effects in one passage play in story order between complete clauses',async()=>{
  const h=await harness();try{
   await configureFoley(h);h.message.content='The page snapped; the glass shattered on the floor.';
   await h.plan();await h.play();
   assert.deepEqual(h.requests.filter(request=>request.action==='freesound').map(request=>request.input.query),['page turn','glass shatter']);
-  const order=(await Promise.all(h.audioBlobs.map(blob=>blob.text()))).map(text=>text==='FREESOUND_PREVIEW'?'sfx':'speech');
+  const order=await playedKinds(h);
   assert.deepEqual(order,['sfx','speech','sfx','speech']);
   assert.deepEqual(h.synthesis.map(request=>request.text),['The page snapped;','the glass shattered on the floor.']);
  }finally{await h.close();}
@@ -4123,7 +4150,7 @@ test('SFX preserves action groups in normal, grouped and Cue playback with no ex
    h.state.soundCues={cues:[{segment:0,trigger,query:'plate clink'}],ambience:[],music:[]};
    const expected=trigger.startsWith('and')?['Once she took the bite, Kellin set the plate back on the walnut edge','and slid his hand across the table.']:['Once she took the bite,','Kellin set the plate back on the walnut edge and slid his hand across the table.'];
    await h.plan();await h.play();assert.deepEqual(h.synthesis.map(request=>request.text),expected);
-   assert.deepEqual((await Promise.all(h.audioBlobs.map(blob=>blob.text()))).map(text=>text==='FREESOUND_PREVIEW'?'sfx':'speech'),['speech','sfx','speech']);
+   assert.deepEqual(await playedKinds(h),['speech','sfx','speech']);
    const generated=h.synthesis.length,planned=h.requests.length;await h.reload();await h.play();assert.equal(h.synthesis.length,generated);assert.equal(h.requests.length,planned);
    await globalThis.__CHOIR_API__.playParagraph({text:sfxSentence});assert.deepEqual(h.synthesis.slice(generated).map(request=>request.text),expected);
   }finally{await h.close();}
@@ -4134,7 +4161,7 @@ test('Replay rebuilds legacy SFX cuts from saved attribution and retains the eff
  const h=await harness();try{
   await configureFoley(h);h.message.content=sfxSentence;h.state.soundCues={cues:[{segment:0,trigger:'set the plate',query:'plate clink'}],ambience:[],music:[]};
   await h.plan();await h.play();const generated=h.synthesis.length,planned=h.requests.filter(request=>request.action==='plan' || request.action==='sfx').length;
-  const database=await new Promise((resolve,reject)=>{const request=indexedDB.open('choir-recordings',2);request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+  const database=await new Promise((resolve,reject)=>{const request=indexedDB.open('choir-recordings');request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
   await new Promise((resolve,reject)=>{
    const transaction=database.transaction('recordings','readwrite'),request=transaction.objectStore('recordings').openCursor();
    request.onsuccess=()=>{const cursor=request.result;if(!cursor)return;const saved=cursor.value,cut=sfxSentence.indexOf('set the plate');
@@ -5144,4 +5171,26 @@ test('Freesound sounds stay on the device, so a reload plays them without a new 
     assert.equal(searches(),first,'no new Freesound search');
     assert.equal(h.state.bedFetches.length+h.state.previewFetches.length,downloads,'no new download');
   }finally{await h.close();}
+});
+
+test('cleanup finds expired audio through the expiry index, leaves kept and foreign audio, and takes no write lock when nothing expired',async()=>{
+ const h=await harness();try{
+  await h.plan();await h.play();
+  const [kept]=(await recordings()).map(row=>row.key);assert.ok(kept);
+  const db=await openRecordings();
+  assert.ok(db.transaction('recordings').objectStore('recordings').indexNames.contains('expiresAt'));
+  const stale=JSON.stringify([...JSON.parse(kept).slice(0,2),'old-message']),foreign=JSON.stringify(['other-namespace','chat-a','old-message']);
+  await new Promise((resolve,reject)=>{const transaction=db.transaction('recordings','readwrite'),store=transaction.objectStore('recordings');
+   store.put({createdAt:1,expiresAt:2,retention:'1'},stale);store.put({createdAt:1,expiresAt:2,retention:'1'},foreign);transaction.oncomplete=resolve;transaction.onerror=()=>reject(transaction.error);});
+  db.close();
+  await h.reload();
+  let keys=[];
+  for(let i=0;i<100;i++){keys=(await recordings()).map(row=>row.key).sort();if(keys.length===2)break;await tick();}
+  assert.deepEqual(keys,[kept,foreign].sort());
+  // With nothing expired, a cleanup only reads the index.
+  const {IDBDatabase}=await import('fake-indexeddb'),open=IDBDatabase.prototype.transaction,modes=[];
+  IDBDatabase.prototype.transaction=function(names,mode){modes.push(mode || 'readonly');return open.call(this,names,mode);};
+  try{await h.reload();for(let i=0;i<20;i++)await tick();}finally{IDBDatabase.prototype.transaction=open;}
+  assert.ok(modes.length>0);assert.ok(!modes.includes('readwrite'),`write transactions on an idle load: ${modes.join(',')}`);
+ }finally{await h.close();}
 });

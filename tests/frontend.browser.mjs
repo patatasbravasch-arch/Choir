@@ -6,6 +6,8 @@ import {validatePlan,speechSourceUnits} from '../src/core.js';
 import {setup} from '../dist/frontend.js';
 const require=process.env.CHOIR_TEST_MODULES?createRequire(path.join(process.env.CHOIR_TEST_MODULES,'package.json')):createRequire(import.meta.url);
 const {JSDOM}=require('jsdom');
+// Browsers expose IDBKeyRange globally; fake-indexeddb only exports it. Use the same copy as the IDBFactory below.
+globalThis.IDBKeyRange??=require('fake-indexeddb').IDBKeyRange;
 const tick=()=>new Promise(r=>setTimeout(r,15));
 const until=async predicate=>{for(let i=0;i<100;i++){if(predicate())return;await tick();}throw new Error('UI did not reach the expected state.');};
 
@@ -23,6 +25,11 @@ test('frontend plans, persists NPCs, plays sequentially, stops, switches chat an
     constructor(url){this.url=url;this.paused=true;audios.push(this);}
     play(){this.paused=false;if(!blockAudio)setTimeout(()=>this.onended?.(),2);return Promise.resolve();}
     pause(){this.paused=true;}
+    // Choir loads upcoming clips early (preload 'auto'); list a player only once Choir starts using it, in play order.
+    get preload(){return this.preloadValue;}
+    set preload(value){this.preloadValue=value;const index=audios.indexOf(this);if(value==='auto' && index>=0){audios.splice(index,1);this.held=true;}}
+    get onended(){return this.endedHandler;}
+    set onended(handler){this.endedHandler=handler;if(handler && this.held){this.held=false;audios.push(this);}}
   }
   globalThis.Audio=FakeAudio;
   let activeTTS=0,peakTTS=0;
