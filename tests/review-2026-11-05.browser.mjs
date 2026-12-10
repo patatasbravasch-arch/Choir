@@ -18,7 +18,9 @@ test('a speaker correction persists in its own chat while navigating during the 
     await h.reload();await h.plan();
     const set=h.ctx.settings.set;let held=false;
     h.ctx.settings.set=async(key,value)=>{
-      if(key==='chat:chat-a' && !held){held=true;await new Promise(resolve=>release=resolve);}
+      // Hold the first write of this correction's save. Unchanged chat settings are no longer rewritten,
+      // so that is the active-plan record unless the chat settings changed too.
+      if(['chat:chat-a','activeplan:chat-a'].includes(key) && !held){held=true;await new Promise(resolve=>release=resolve);}
       return set(key,value);
     };
     const select=h.$('preview').querySelector('select[aria-label="Speaker of block 2"]');
@@ -26,7 +28,10 @@ test('a speaker correction persists in its own chat while navigating during the 
     await until(()=>release);
     h.state.active='chat-b';const navigation=h.subscriptions.get('chat.active')();await tick();
     release();release=null;await navigation;
-    const saved=[...h.store].find(([key,value])=>key.startsWith('plan:') && value.chatId==='chat-a')?.[1];
+    const savedPlan=()=>[...h.store].find(([key,value])=>key.startsWith('plan:') && value.chatId==='chat-a')?.[1];
+    // The released save finishes on its own after the navigation; wait for it before checking.
+    await until(()=>savedPlan()?.attribution.segments[1].speaker==='Guard').catch(()=>{});
+    const saved=savedPlan();
     assert.equal(saved?.attribution.segments[1].speaker,'Guard','the save uses its captured plan after the active chat changes');
     h.state.active='chat-a';await h.subscriptions.get('chat.active')();
     assert.equal(JSON.parse(h.$('planJson').value).segments[1].speaker,'Guard');

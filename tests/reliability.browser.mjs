@@ -893,6 +893,22 @@ test('skipping to the next paragraph while its speech is being prepared keeps th
   }finally{h.state.blockAudio=false;h.state.releaseSynthesis?.();await h.close();}
 });
 
+test('a save that changes nothing does not rewrite stored settings',async()=>{
+ const h=await harness();try{
+  h.$('chunk').value='700';h.$('chunk').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));
+  await until(()=>h.$('saveState').textContent==='Saved automatically' && h.store.get('chat:chat-a').chunk===700);
+  const writes=[];const set=h.ctx.settings.set;h.ctx.settings.set=(key,value)=>{writes.push(key);return set(key,value);};
+  // Change a field and put it back: the second autosave has the same values as storage.
+  h.$('chunk').value='701';h.$('chunk').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));
+  h.$('chunk').value='700';h.$('chunk').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));
+  await until(()=>h.$('saveState').textContent==='Saved automatically');for(let i=0;i<5;i++)await tick();
+  assert.deepEqual(writes.filter(key=>key==='chat:chat-a' || key==='settings:global'),[]);
+  h.$('chunk').value='900';h.$('chunk').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));
+  await until(()=>h.store.get('chat:chat-a').chunk===900);
+  assert.ok(writes.includes('chat:chat-a'));
+ }finally{await h.close();}
+});
+
 test('autosave hides the manual save button and exposes a working retry only after storage failure',async()=>{
   const h=await harness();try{
     assert.equal(h.$('save').hidden,true);assert.equal(h.$('save').textContent,'Retry save');
