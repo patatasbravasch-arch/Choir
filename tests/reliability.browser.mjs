@@ -486,6 +486,10 @@ async function harness(mixerPreferences,mobile=false){
           const title=state.musicTitles?.[request.input.feels?.[0]] || state.musicTitle || 'Crypto',reply=()=>backend?.({namespace:'choir',id:request.id,result:{title,url:`https://incompetech.com/music/royalty-free/mp3-royaltyfree/${title}.mp3`}});
           if(state.holdMusic){state.releaseMusic=reply;return;}result={title,url:`https://incompetech.com/music/royalty-free/mp3-royaltyfree/${title}.mp3`};
         }
+        else if(request.action==='geminiDialogue'){
+          if(state.geminiError){backend({namespace:'choir',id:request.id,error:state.geminiError});return;}
+          result={parts:[{data:'AQACAA==',mimeType:'audio/L16;codec=pcm;rate=24000'},{data:'AwAEAA==',mimeType:'audio/L16;codec=pcm;rate=24000'}]};
+        }
         else if(request.action==='searchVoices')result={results:state.voiceSearchResults || [{id:'community_fish_voice',name:'Community narrator',description:'A warm, steady storyteller.'}]};
         else if(request.action==='cardCast')result={roles:state.cardRoles || []};
         else if(request.action==='testPlanner')result={provider:'Planner',model:'text-model',response:'READY'};
@@ -2740,6 +2744,41 @@ test('OpenRouter Gemini groups only two preset voices per call despite the provi
  }finally{await h.close();}
 });
 
+test('Two-voice Gemini calls send grouped clips to the connection address when the relay sends one voice',async()=>{
+ const h=await openRouterGroupingHarness('gemini');try{
+  h.connections[0].provider='google_tts';h.connections[0].model='gemini-3.8-flash-tts';h.connections[0].api_url='https://proxy.example/google';
+  h.state.providers=[{id:'google_tts',capabilities:{parameters:{speech_style:{type:'string'}}}}];
+  h.message.content=Array.from({length:3},(_,i)=>`The bell rang ${i+1} times. "I hear it."`).join(' ');
+  const direct=()=>h.requests.filter(request=>request.action==='geminiDialogue');
+  // Off by default: one voice per relay call, as before.
+  await h.reload();await h.plan();await h.play();
+  assert.equal(direct().length,0);assert.ok(h.synthesis.length>1);assert.ok(h.synthesis.every(request=>!request.parameters.turns));
+  const relayCalls=h.synthesis.length;
+  // Ticking the option turns grouping on too.
+  await toggle(h,'batchSpeech',false);assert.equal(h.$('geminiDirectKeyField').hidden,true);
+  h.$('geminiDirect').click();await until(()=>h.$('saveState').textContent==='Saved automatically');
+  assert.equal(h.$('batchSpeech').checked,true);assert.equal(h.$('geminiDirectKeyField').hidden,false);
+  const typeKey=async value=>{h.$('geminiDirectKey').value=value;h.$('geminiDirectKey').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));await until(()=>h.$('saveState').textContent==='Saved automatically' && (h.store.get('settings:global')?.geminiDirectKey ?? h.store.get('chat:chat-a')?.geminiDirectKey)===value);};
+  await typeKey('test-key');await h.reload();
+  assert.equal(h.$('geminiDirect').checked,true);assert.equal(h.$('geminiDirectKey').value,'test-key');
+  assert.match(h.$('groupingStatus').textContent,/Choir sends those calls itself/);
+  await h.plan();await h.play();
+  assert.equal(direct().length,1);assert.equal(h.synthesis.length,relayCalls,'the grouped clip does not go through the relay');
+  const input=direct()[0].input;
+  assert.equal(input.apiUrl,'https://proxy.example/google');assert.equal(input.apiKey,'test-key');assert.equal(input.model,'gemini-3.8-flash-tts');
+  assert.deepEqual([...new Set(input.turns.map(turn=>turn.voice))],['Charon','Puck']);
+  assert.equal(input.turns.map(turn=>turn.text).join(' '),h.message.content);
+  await h.play();assert.equal(direct().length,1,'replay reuses the two-voice clip');
+  // Without a key the option explains itself and nothing is sent directly.
+  await typeKey('');await h.reload();
+  assert.match(h.$('groupingStatus').textContent,/need a Gemini API key/);
+  // A failed direct call reports the error instead of playing silence.
+  await typeKey('test-key');h.state.geminiError='Gemini HTTP 403: denied';await h.reload();
+  h.message.content='The door creaked. "Who is there?"';await h.plan();h.footer.querySelector('button').click();
+  await until(()=>/Gemini HTTP 403/.test(h.$('status').textContent));
+ }finally{await h.close();}
+});
+
 test('Gemini multi-speaker grouping survives loudness matching and cached replay without extra short calls',async()=>{
  for(const native of [false,true]){
   const h=await openRouterGroupingHarness('gemini');try{
@@ -2759,7 +2798,7 @@ test('Gemini multi-speaker grouping survives loudness matching and cached replay
    await toggle(h,'normalizeLoudness',true);await h.play();assert.equal(h.synthesis.length,1);
    if(native){
     delete h.state.providers[0].capabilities.multiSpeaker;await h.reload();
-    assert.match(h.$('groupingStatus').textContent,/support must be installed on this Lumiverse server/);
+    assert.match(h.$('groupingStatus').textContent,/tick Two-voice Gemini calls/);
     assert.doesNotMatch(h.$('groupingStatus').textContent,/loudness-matched as one clip/);
     await h.plan();await h.play();assert.equal(h.synthesis.length,8,'six unique narration passages and one repeated character line use seven additional cached requests');
     assert.ok(h.synthesis.slice(1).every(request=>!request.parameters.turns),'old relays never receive an ignored dialogue payload');

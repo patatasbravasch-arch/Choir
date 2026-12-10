@@ -133,7 +133,8 @@ export function backendRequestKind(action) {
   return ['plan','planJev','planWithJev','testPlanner','skipCheck','skipRules','cardCast'].includes(action)?'Planner'
     : ['sfx','freesound','freesoundPreview'].includes(action)?'Sound effect'
     : ['music','musicAudio'].includes(action)?'Music'
-    : action==='searchVoices'?'Voice search':'Choir';
+    : action==='searchVoices'?'Voice search'
+    : action==='geminiDialogue'?'Gemini speech':'Choir';
 }
 
 // Some presets write braille or Hangul blanks for spaces: "Vic⠀Havoc" is still Vic Havoc.
@@ -1276,6 +1277,17 @@ export function geminiDialogueBody(turns,{model='',temperature,languageCode=''}=
     const metadata={...(voices.size>1?{speaker:alias(turn.speaker)}:{}),...(turn.style?{style:turn.style}:{})};
     return {text:turn.text,...(Object.keys(metadata).length?{speech_metadata:metadata}:{})};
   })}],generationConfig};
+}
+// The generateContent address for a Google TTS connection: its own base URL (a proxy, say) or
+// Google's API, trimmed the way Lumiverse trims it. The key goes in ?key= as Lumiverse sends it.
+export function geminiDialogueUrl(apiUrl,model) {
+  let base=String(apiUrl || '').trim() || 'https://generativelanguage.googleapis.com';
+  base=base.replace(/\/+$/,'').replace(/\/v1beta\/models(?:\/.*)?$/,'').replace(/\/v1beta$/,'');
+  let url;try{url=new URL(base);}catch{throw new Error('The Google TTS connection has an invalid address.');}
+  if(url.protocol!=='https:' || url.username || url.password)throw new Error('Two-voice Gemini calls need an https address without a user name or password.');
+  const id=String(model || '').trim().replace(/^models\//,'');
+  if(!geminiDialogueModel(id))throw new Error(`Two-voice Gemini calls need Gemini 3.8 Flash TTS or Flash-Lite TTS, not ${id || 'no model'}.`);
+  return `${base}/v1beta/models/${encodeURIComponent(id)}:generateContent`;
 }
 // Gemini answers with raw 16-bit mono PCM (audio/L16;rate=24000); browsers need a WAV header.
 export function pcmWav(pcm,sampleRate=24000) {

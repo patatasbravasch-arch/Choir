@@ -134,7 +134,8 @@ function backendRequestKind(action) {
   return ['plan','planJev','planWithJev','testPlanner','skipCheck','skipRules','cardCast'].includes(action)?'Planner'
     : ['sfx','freesound','freesoundPreview'].includes(action)?'Sound effect'
     : ['music','musicAudio'].includes(action)?'Music'
-    : action==='searchVoices'?'Voice search':'Choir';
+    : action==='searchVoices'?'Voice search'
+    : action==='geminiDialogue'?'Gemini speech':'Choir';
 }
 
 // Some presets write braille or Hangul blanks for spaces: "Vic⠀Havoc" is still Vic Havoc.
@@ -1245,6 +1246,57 @@ function speechProviderFamily(provider='',model='') {
   if(name.includes('fish'))return 'fish_audio';
   if(['google_tts','google_vertex_tts','google','aistudio','vertex','google-ai-studio','vertex-ai','gemini'].includes(name) || name.includes('vertex') || name.includes('aistudio'))return 'gemini';
   return name;
+}
+
+// Gemini models that take a two-voice request (speech_config.multi_speaker_voice_config with
+// per-turn speech_metadata). Google allows at most two prebuilt voices per request.
+const GEMINI_DIALOGUE_MODEL=/^(?:models\/)?gemini-3\.8-flash(?:-lite)?-tts$/;
+const GEMINI_DIALOGUE_SPEAKERS=2;
+const geminiDialogueModel=model=>GEMINI_DIALOGUE_MODEL.test(String(model || '').trim());
+// The generateContent body for a grouped Gemini clip, sent straight to Google with the user's own
+// key when the Lumiverse relay only speaks with one voice. Same shape as the relay patch in patches/.
+function geminiDialogueBody(turns,{model='',temperature,languageCode=''}={}) {
+  if(!geminiDialogueModel(model))throw new Error(`Two-voice Gemini calls need Gemini 3.8 Flash TTS or Flash-Lite TTS, not ${model || 'no model'}.`);
+  if(!Array.isArray(turns) || !turns.length || turns.length>200)throw new Error('A two-voice Gemini call needs 1 to 200 turns.');
+  const voices=new Map();
+  for(const turn of turns){
+    if(!turn || typeof turn.speaker!=='string' || !turn.speaker.trim() || typeof turn.text!=='string' || !turn.text.trim() || turn.style!=null && typeof turn.style!=='string')throw new Error('Each turn needs a speaker and text.');
+    if(!GEMINI_VOICES.some(voice=>voice.id===turn.voice))throw new Error(`${turn.voice || 'This voice'} is not a prebuilt Gemini voice, so it cannot share a call.`);
+    if(voices.has(turn.speaker) && voices.get(turn.speaker)!==turn.voice)throw new Error(`${turn.speaker} has two voices in one call.`);
+    voices.set(turn.speaker,turn.voice);
+  }
+  if(voices.size>GEMINI_DIALOGUE_SPEAKERS)throw new Error('Gemini combines at most two voices per call.');
+  if(turns.reduce((total,turn)=>total+new TextEncoder().encode(turn.text+(turn.style || '')).length,0)>6000)throw new Error('This clip is too long for one Gemini call (6000 bytes).');
+  const names=[...voices.keys()],alias=speaker=>`Speaker${names.indexOf(speaker)}`;
+  const speech={};
+  if(voices.size>1)speech.multi_speaker_voice_config={speaker_voice_configs:names.map(name=>({speaker:alias(name),voice_config:{prebuilt_voice_config:{voice_name:voices.get(name)}}}))};
+  else speech.voice_config={prebuilt_voice_config:{voice_name:voices.get(names[0])}};
+  if(typeof languageCode==='string' && languageCode.trim())speech.language_code=languageCode.trim();
+  const generationConfig={responseModalities:['AUDIO'],speech_config:speech};
+  if(typeof temperature==='number' && Number.isFinite(temperature))generationConfig.temperature=temperature;
+  return {contents:[{role:'user',parts:turns.map(turn=>{
+    const metadata={...(voices.size>1?{speaker:alias(turn.speaker)}:{}),...(turn.style?{style:turn.style}:{})};
+    return {text:turn.text,...(Object.keys(metadata).length?{speech_metadata:metadata}:{})};
+  })}],generationConfig};
+}
+// The generateContent address for a Google TTS connection: its own base URL (a proxy, say) or
+// Google's API, trimmed the way Lumiverse trims it. The key goes in ?key= as Lumiverse sends it.
+function geminiDialogueUrl(apiUrl,model) {
+  let base=String(apiUrl || '').trim() || 'https://generativelanguage.googleapis.com';
+  base=base.replace(/\/+$/,'').replace(/\/v1beta\/models(?:\/.*)?$/,'').replace(/\/v1beta$/,'');
+  let url;try{url=new URL(base);}catch{throw new Error('The Google TTS connection has an invalid address.');}
+  if(url.protocol!=='https:' || url.username || url.password)throw new Error('Two-voice Gemini calls need an https address without a user name or password.');
+  const id=String(model || '').trim().replace(/^models\//,'');
+  if(!geminiDialogueModel(id))throw new Error(`Two-voice Gemini calls need Gemini 3.8 Flash TTS or Flash-Lite TTS, not ${id || 'no model'}.`);
+  return `${base}/v1beta/models/${encodeURIComponent(id)}:generateContent`;
+}
+// Gemini answers with raw 16-bit mono PCM (audio/L16;rate=24000); browsers need a WAV header.
+function pcmWav(pcm,sampleRate=24000) {
+  const bytes=pcm instanceof Uint8Array?pcm:new Uint8Array(pcm),data=new Uint8Array(44+bytes.length),view=new DataView(data.buffer);
+  for(const [offset,text] of [[0,'RIFF'],[8,'WAVE'],[12,'fmt '],[36,'data']])[...text].forEach((char,index)=>view.setUint8(offset+index,char.charCodeAt(0)));
+  view.setUint32(4,36+bytes.length,true);view.setUint32(16,16,true);view.setUint16(20,1,true);view.setUint16(22,1,true);
+  view.setUint32(24,sampleRate,true);view.setUint32(28,sampleRate*2,true);view.setUint16(32,2,true);view.setUint16(34,16,true);view.setUint32(40,bytes.length,true);
+  data.set(bytes,44);return data;
 }
 
 function speechRequestLimits(provider = '', model = '') {
@@ -3942,6 +3994,30 @@ spindle.onFrontendMessage((message, userId, frontendSessionId) => {
       if (controller.signal.aborted) return;
       if (response.status < 200 || response.status >= 300) throw new Error(`Freesound preview HTTP ${response.status}`);
       send({result:{base64:response.body,mimeType:(response.headers?.['content-type'] || 'audio/mpeg').split(';')[0]}}); return;
+    }
+    if (message.action === 'geminiDialogue') {
+      // A grouped Gemini clip with two voices, sent to the Google TTS connection's address (Google's
+      // API unless the connection names another) with the user's own key, because the Lumiverse
+      // relay only sends one voice per call. The audio parts come back as base64 PCM.
+      const apiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
+      if (!apiKey) throw new Error('Two-voice Gemini calls need a Gemini API key in Choir settings.');
+      const model = String(input.model || '').trim().replace(/^models\//, '');
+      const body = geminiDialogueBody(input.turns, { model, temperature: input.temperature, languageCode: input.languageCode });
+      progress({ stage: 'waiting for Gemini speech' });
+      const address = geminiDialogueUrl(input.apiUrl, model);
+      const response = await spindle.cors(`${address}?key=${encodeURIComponent(apiKey)}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+      });
+      if (controller.signal.aborted) return;
+      let data;
+      try { data = typeof response?.body === 'string' ? JSON.parse(response.body) : response?.body; } catch { data = null; }
+      if (!response || response.status < 200 || response.status >= 300) {
+        const detail = String(data?.error?.message || (typeof response?.body === 'string' ? response.body : '') || '').split(apiKey).join('[redacted]').split(encodeURIComponent(apiKey)).join('[redacted]').slice(0, 300);
+        throw new Error(`Gemini HTTP ${response?.status ?? 'error'}${detail ? `: ${detail}` : ''}`);
+      }
+      const parts = (data?.candidates?.[0]?.content?.parts || []).map(part => part?.inlineData || part?.inline_data).filter(part => typeof part?.data === 'string' && part.data);
+      if (!parts.length) throw new Error(`Gemini returned no audio${data?.candidates?.[0]?.finishReason ? ` (${data.candidates[0].finishReason})` : ''}.`);
+      send({ result: { parts: parts.map(part => ({ data: part.data, mimeType: String(part.mimeType || part.mime_type || 'audio/L16;rate=24000') })) } }); return;
     }
     if (message.action === 'freesound') {
       const apiKey = typeof input.apiKey === 'string' && input.apiKey.trim() ? input.apiKey.trim() : '';

@@ -2020,3 +2020,24 @@ test('saved plans are kept as one file each in user storage, and the ping says s
   assert.match((await none.result()).message.error,/storage is unavailable/);
   none.send('ping',{},'np');assert.equal((await none.result()).message.result.planFiles,false);
 });
+
+test('two-voice Gemini calls go to the connection address with the key and return the audio parts without leaking the key',async()=>{
+  const calls=[];
+  const h=await harness(null,null,null,null,null,null,{},{cors:async(url,options)=>{calls.push({url,options});return {status:200,headers:{'content-type':'application/json'},body:JSON.stringify({candidates:[{content:{parts:[{inlineData:{mimeType:'audio/L16;codec=pcm;rate=24000',data:'AQACAA=='}}]}}]})};}});
+  const turns=[{speaker:'Narrator',voice:'Charon',text:'The gate opened.',style:'Calm'},{speaker:'Alice',voice:'Kore',text:'Hello.',style:'Warm'}];
+  h.send('geminiDialogue',{apiKey:'secret key',apiUrl:'https://proxy.example/google',model:'gemini-3.8-flash-tts',turns});
+  const message=(await h.result()).message;assert.equal(message.error,undefined);
+  assert.equal(JSON.stringify(message.result.parts),JSON.stringify([{data:'AQACAA==',mimeType:'audio/L16;codec=pcm;rate=24000'}]));
+  assert.equal(calls.length,1);assert.equal(calls[0].url,'https://proxy.example/google/v1beta/models/gemini-3.8-flash-tts:generateContent?key=secret%20key');
+  const body=JSON.parse(calls[0].options.body);assert.equal(calls[0].options.method,'POST');
+  assert.equal(body.generationConfig.speech_config.multi_speaker_voice_config.speaker_voice_configs.map(item=>item.voice_config.prebuilt_voice_config.voice_name).join(),'Charon,Kore');
+
+  const failing=await harness(null,null,null,null,null,null,{},{cors:async url=>({status:400,headers:{},body:JSON.stringify({error:{message:`bad request for ${url}`}})})});
+  failing.send('geminiDialogue',{apiKey:'secret key',model:'gemini-3.8-flash-tts',turns});
+  const failed=(await failing.result()).message;
+  assert.match(failed.error,/Gemini HTTP 400/);assert.doesNotMatch(failed.error,/secret/);
+
+  const keyless=await harness(null,null,null,null,null,null,{},{cors:async()=>{throw Error('no call expected');}});
+  keyless.send('geminiDialogue',{apiKey:'',model:'gemini-3.8-flash-tts',turns});
+  assert.match((await keyless.result()).message.error,/Gemini API key/);
+});

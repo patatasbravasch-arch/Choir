@@ -18,6 +18,8 @@ Bare documented vocal tags survive the story HTML filter; arbitrary tags, attrib
 
 Compatible prebuilt Gemini turns can share one request with separate speaker/voice mappings and styles. Passage loudness matching applies to the returned clip as a whole. Different connections, custom IDs, incompatible channel levels/speeds, and an added voice gap can require separate requests.
 
+Stock Lumiverse relays send one Gemini voice per call. **Two-voice Gemini calls** (Settings → Performance, off by default) lets Choir send grouped two-voice clips itself, with a key entered in Choir, to the selected Google AI Studio TTS connection's address. The request is the same `multi_speaker_voice_config` body as the relay patch in `patches/`, with one `speech_metadata` per turn.
+
 Add a custom or regional voice ID with its description under Cast tools. Choir recognizes `voice_...` and temporary `voicekey_...` IDs as Gemini when migrating older unscoped catalogues, including OpenRouter catalogue filtering. This does not create or replicate a voice: the selected Lumiverse provider must support the ID. Google documents seven-day expiry for stateless voice keys. Provider acceptance of a real custom voice must be checked with that connection; synthetic catalogue tests do not establish it.
 
 ## Relay work and future improvements

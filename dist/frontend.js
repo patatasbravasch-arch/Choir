@@ -134,7 +134,8 @@ function backendRequestKind(action) {
   return ['plan','planJev','planWithJev','testPlanner','skipCheck','skipRules','cardCast'].includes(action)?'Planner'
     : ['sfx','freesound','freesoundPreview'].includes(action)?'Sound effect'
     : ['music','musicAudio'].includes(action)?'Music'
-    : action==='searchVoices'?'Voice search':'Choir';
+    : action==='searchVoices'?'Voice search'
+    : action==='geminiDialogue'?'Gemini speech':'Choir';
 }
 
 // Some presets write braille or Hangul blanks for spaces: "Vic⠀Havoc" is still Vic Havoc.
@@ -1245,6 +1246,57 @@ function speechProviderFamily(provider='',model='') {
   if(name.includes('fish'))return 'fish_audio';
   if(['google_tts','google_vertex_tts','google','aistudio','vertex','google-ai-studio','vertex-ai','gemini'].includes(name) || name.includes('vertex') || name.includes('aistudio'))return 'gemini';
   return name;
+}
+
+// Gemini models that take a two-voice request (speech_config.multi_speaker_voice_config with
+// per-turn speech_metadata). Google allows at most two prebuilt voices per request.
+const GEMINI_DIALOGUE_MODEL=/^(?:models\/)?gemini-3\.8-flash(?:-lite)?-tts$/;
+const GEMINI_DIALOGUE_SPEAKERS=2;
+const geminiDialogueModel=model=>GEMINI_DIALOGUE_MODEL.test(String(model || '').trim());
+// The generateContent body for a grouped Gemini clip, sent straight to Google with the user's own
+// key when the Lumiverse relay only speaks with one voice. Same shape as the relay patch in patches/.
+function geminiDialogueBody(turns,{model='',temperature,languageCode=''}={}) {
+  if(!geminiDialogueModel(model))throw new Error(`Two-voice Gemini calls need Gemini 3.8 Flash TTS or Flash-Lite TTS, not ${model || 'no model'}.`);
+  if(!Array.isArray(turns) || !turns.length || turns.length>200)throw new Error('A two-voice Gemini call needs 1 to 200 turns.');
+  const voices=new Map();
+  for(const turn of turns){
+    if(!turn || typeof turn.speaker!=='string' || !turn.speaker.trim() || typeof turn.text!=='string' || !turn.text.trim() || turn.style!=null && typeof turn.style!=='string')throw new Error('Each turn needs a speaker and text.');
+    if(!GEMINI_VOICES.some(voice=>voice.id===turn.voice))throw new Error(`${turn.voice || 'This voice'} is not a prebuilt Gemini voice, so it cannot share a call.`);
+    if(voices.has(turn.speaker) && voices.get(turn.speaker)!==turn.voice)throw new Error(`${turn.speaker} has two voices in one call.`);
+    voices.set(turn.speaker,turn.voice);
+  }
+  if(voices.size>GEMINI_DIALOGUE_SPEAKERS)throw new Error('Gemini combines at most two voices per call.');
+  if(turns.reduce((total,turn)=>total+new TextEncoder().encode(turn.text+(turn.style || '')).length,0)>6000)throw new Error('This clip is too long for one Gemini call (6000 bytes).');
+  const names=[...voices.keys()],alias=speaker=>`Speaker${names.indexOf(speaker)}`;
+  const speech={};
+  if(voices.size>1)speech.multi_speaker_voice_config={speaker_voice_configs:names.map(name=>({speaker:alias(name),voice_config:{prebuilt_voice_config:{voice_name:voices.get(name)}}}))};
+  else speech.voice_config={prebuilt_voice_config:{voice_name:voices.get(names[0])}};
+  if(typeof languageCode==='string' && languageCode.trim())speech.language_code=languageCode.trim();
+  const generationConfig={responseModalities:['AUDIO'],speech_config:speech};
+  if(typeof temperature==='number' && Number.isFinite(temperature))generationConfig.temperature=temperature;
+  return {contents:[{role:'user',parts:turns.map(turn=>{
+    const metadata={...(voices.size>1?{speaker:alias(turn.speaker)}:{}),...(turn.style?{style:turn.style}:{})};
+    return {text:turn.text,...(Object.keys(metadata).length?{speech_metadata:metadata}:{})};
+  })}],generationConfig};
+}
+// The generateContent address for a Google TTS connection: its own base URL (a proxy, say) or
+// Google's API, trimmed the way Lumiverse trims it. The key goes in ?key= as Lumiverse sends it.
+function geminiDialogueUrl(apiUrl,model) {
+  let base=String(apiUrl || '').trim() || 'https://generativelanguage.googleapis.com';
+  base=base.replace(/\/+$/,'').replace(/\/v1beta\/models(?:\/.*)?$/,'').replace(/\/v1beta$/,'');
+  let url;try{url=new URL(base);}catch{throw new Error('The Google TTS connection has an invalid address.');}
+  if(url.protocol!=='https:' || url.username || url.password)throw new Error('Two-voice Gemini calls need an https address without a user name or password.');
+  const id=String(model || '').trim().replace(/^models\//,'');
+  if(!geminiDialogueModel(id))throw new Error(`Two-voice Gemini calls need Gemini 3.8 Flash TTS or Flash-Lite TTS, not ${id || 'no model'}.`);
+  return `${base}/v1beta/models/${encodeURIComponent(id)}:generateContent`;
+}
+// Gemini answers with raw 16-bit mono PCM (audio/L16;rate=24000); browsers need a WAV header.
+function pcmWav(pcm,sampleRate=24000) {
+  const bytes=pcm instanceof Uint8Array?pcm:new Uint8Array(pcm),data=new Uint8Array(44+bytes.length),view=new DataView(data.buffer);
+  for(const [offset,text] of [[0,'RIFF'],[8,'WAVE'],[12,'fmt '],[36,'data']])[...text].forEach((char,index)=>view.setUint8(offset+index,char.charCodeAt(0)));
+  view.setUint32(4,36+bytes.length,true);view.setUint32(16,16,true);view.setUint16(20,1,true);view.setUint16(22,1,true);
+  view.setUint32(24,sampleRate,true);view.setUint32(28,sampleRate*2,true);view.setUint16(32,2,true);view.setUint16(34,16,true);view.setUint32(40,bytes.length,true);
+  data.set(bytes,44);return data;
 }
 
 function speechRequestLimits(provider = '', model = '') {
@@ -4295,6 +4347,8 @@ export async function setup(ctx) {
     <p data-et="plannerHint" role="note" style="font-size:.85em;opacity:.75;margin:6px 0 0" hidden></p>
     <div class="et-row">
       <label class="et-check" title="Combine compatible passages into fewer TTS calls; grouped clips share one level."><input data-et="batchSpeech" type="checkbox"> Group speech requests</label>
+      <label class="et-check" title="For Google TTS connections on Gemini 3.8 Flash TTS or Flash-Lite TTS. Choir sends grouped two-voice clips itself, to the connection's address, because Lumiverse sends one voice per call."><input data-et="geminiDirect" type="checkbox"> Two-voice Gemini calls</label>
+      <label data-et="geminiDirectKeyField" style="flex-basis:100%" hidden>Gemini API key for two-voice calls<input data-et="geminiDirectKey" type="password" autocomplete="off" placeholder="The key your Google TTS connection uses"><small class="et-hint">Lumiverse keeps connection keys private, so Choir needs its own copy. Saved in Choir preferences and sent only to the connection's address (Google's API unless the connection names another).</small></label>
       <small data-et="groupingStatus" role="status" style="opacity:.75;flex-basis:100%;line-height:1.5" hidden></small>
     </div>
     </section><section data-choir-page="play"><h4 class="et-subhead">Sound</h4>
@@ -4799,7 +4853,7 @@ export async function setup(ctx) {
   const paragraphPrefetchControllers=new Set();
   // Set while a chat's settings load: the editors are empty or stale until then, so nothing may be saved.
   let chatLoading=false,refusedWhileLoading=false;
-  const defaults = () => ({planner:'',connection:'',decisionConnection:'',styleParam:'',defaultAccent:'',apiBase:'/api/v1',chunk:1800,batchSpeech:false,concurrency:1,plannerTokens:8192,
+  const defaults = () => ({planner:'',connection:'',decisionConnection:'',styleParam:'',defaultAccent:'',apiBase:'/api/v1',chunk:1800,batchSpeech:false,geminiDirect:false,geminiDirectKey:'',concurrency:1,plannerTokens:8192,
     prefetch:1,normalizeLoudness:true,skipMeta:true,allowLlmFallback:false,injectPlan:'off',sectionButtons:false,paranoidMode:false,connectionMode:'several',enableMixer:false,singleVoices:{},
     extraVoices:'',ignoredTags:'',autoSkipRules:false,useStyle:true,auto:false,autoPlan:false,showAutoPlanAction:false,muteNarrator:false,enableSfx:true,enableAmbience:true,enableMusic:false,loopMusic:false,freesoundApiKey:'',npcPolicy:{mode:'llm',route:'',voice:'',voices:[]},fishVoiceSource:'community',plannerMode:'llm',useFastClassifier:false,useJev:false,jevApiKey:'',jevEndpoint:'https://api.typesafe.ai/v1',planBatchChars:3600,planBatchUnits:24,retention:'forever',readAlong:'off',followNarration:false,actingIntensity:0,casts:{},fixed:[
       {speaker:'Narrator',voice:'Charon',style:'Clear, measured narration'},
@@ -5611,7 +5665,7 @@ export async function setup(ctx) {
   const settingsKey = id => `chat:${id}`;
   const GLOBAL_SETTINGS_KEY='settings:global';
   const CAPTURED_DEFAULTS_KEY='settings:captured-defaults';
-  const preferenceFields=['planner','decisionConnection','connection','connectionMode','enableMixer','styleParam','defaultAccent','apiBase','chunk','batchSpeech','plannerTokens','retention','concurrency','prefetch','normalizeLoudness','skipMeta','allowLlmFallback','injectPlan','sectionButtons','paranoidMode','extraVoices','extraVoiceRoutes','useStyle','auto','autoPlan','showAutoPlanAction','ignoredTags','autoSkipRules','fishVoiceSource','plannerMode','useFastClassifier','useJev','jevEndpoint','enableSfx','enableAmbience','enableMusic','loopMusic','freesoundApiKey','readAlong','followNarration','actingIntensity'];
+  const preferenceFields=['planner','decisionConnection','connection','connectionMode','enableMixer','styleParam','defaultAccent','apiBase','chunk','batchSpeech','geminiDirect','geminiDirectKey','plannerTokens','retention','concurrency','prefetch','normalizeLoudness','skipMeta','allowLlmFallback','injectPlan','sectionButtons','paranoidMode','extraVoices','extraVoiceRoutes','useStyle','auto','autoPlan','showAutoPlanAction','ignoredTags','autoSkipRules','fishVoiceSource','plannerMode','useFastClassifier','useJev','jevEndpoint','enableSfx','enableAmbience','enableMusic','loopMusic','freesoundApiKey','readAlong','followNarration','actingIntensity'];
   const defaultVoiceFields=['voice','route','gender','style','accent','deliveryMode','excluded'];
   let capturedDefaults=null,defaultOperation=false,defaultsRevision=0;
   let closeDefaultEditor;
@@ -6248,8 +6302,9 @@ export async function setup(ctx) {
         inspected={id:++ttsRequestSequence,speaker,origin,body,connection:`${connection.name || connection.id} · ${connection.provider}`,time:new Date().toLocaleTimeString(),at:Date.now(),chars:String(text || '').length,status:'Sending'};
         ttsRequestLog.push(inspected);if(ttsRequestLog.length>50)ttsRequestLog.shift();renderTtsInspector();
       }
-      const response=await api('/tts/synthesize',{method:'POST',headers:{'Content-Type':'application/json'},body,signal:request.signal});
-      const blob=await response.blob();
+      const blob=Array.isArray(parameters?.turns) && directGemini(connection)
+        ?await directGeminiSpeech(connection,parameters,request.signal)
+        :await api('/tts/synthesize',{method:'POST',headers:{'Content-Type':'application/json'},body,signal:request.signal}).then(response=>response.blob());
       // An empty or non-audio success would be cached and fail every replay; it is a failed request.
       if(blob.size===0 || /^(?:text\/|application\/(?:json|xml))/i.test(blob.type || ''))throw new Error(blob.size?`The TTS connection returned ${blob.type} instead of audio.`:'The TTS connection returned empty audio.');
       if(inspected){inspected.status='Succeeded';inspected.ms=Date.now()-inspected.at;renderTtsInspector();}return blob;
@@ -6261,6 +6316,18 @@ export async function setup(ctx) {
       const label=provider?.displayName || (connection.provider==='fish_audio'?'Fish Audio':connection.provider==='openai_tts'?'GPT TTS':connection.provider || 'TTS');
       throw new Error(`${label} speech failed for ${speaker} (${connection.name || connection.id}; model ${connection.model || 'default'}; voice ${voice || 'default'}): ${error.message}`);
     }finally{clearTimeout(timeout);signal?.removeEventListener('abort',cancel);if(inspected && !disposed)renderTtsInspector();}
+  }
+  // A grouped two-voice clip sent by Choir to the Google TTS connection's address. Gemini returns
+  // 16-bit PCM parts, joined here into one WAV.
+  async function directGeminiSpeech(connection,parameters,signal){
+    const result=await rpc('geminiDialogue',{apiKey:String(config.geminiDirectKey || '').trim(),apiUrl:connection.api_url || '',model:connection.model,
+      turns:parameters.turns,temperature:parameters.temperature,languageCode:parameters.language_code},signal);
+    const parts=(result?.parts || []).map(part=>({bytes:Uint8Array.from(atob(part.data),char=>char.charCodeAt(0)),mimeType:String(part.mimeType || '')}));
+    if(!parts.length)throw new Error('Gemini returned no audio.');
+    if(parts.length===1 && !/audio\/(?:l16|pcm)/i.test(parts[0].mimeType))return new Blob([parts[0].bytes],{type:parts[0].mimeType || 'audio/wav'});
+    const rate=Number(/rate=(\d+)/i.exec(parts[0].mimeType)?.[1] || 24000),pcm=new Uint8Array(parts.reduce((sum,part)=>sum+part.bytes.length,0));
+    let offset=0;for(const part of parts){pcm.set(part.bytes,offset);offset+=part.bytes.length;}
+    return new Blob([pcmWav(pcm,rate)],{type:'audio/wav'});
   }
   function option(select,value,label) {const node=document.createElement('option');node.value=value;node.textContent=label;select.append(node);}
   let previewAudio = null, voiceLibraryTitleId = 0;
@@ -6856,7 +6923,7 @@ export async function setup(ctx) {
       casts:{...config.casts,[scope(config)]:npcRows.filter(v=>root.contains(v.row)).map(v=>v.read())},
       planner:$('planner').value,connection:$('connection').value,decisionConnection:$('decisionConnection')?$('decisionConnection').value:(config.decisionConnection||''),
       styleParam:$('styleParam').value,defaultAccent:$('defaultAccent').value.trim().slice(0,300),apiBase:$('apiBase').value.trim(),chunk:Number($('chunk').value),
-      plannerTokens:Number($('plannerTokens').value),retention:$('retention').value,batchSpeech:$('batchSpeech').checked,concurrency:Number($('concurrency').value),
+      plannerTokens:Number($('plannerTokens').value),retention:$('retention').value,batchSpeech:$('batchSpeech').checked,geminiDirect:$('geminiDirect').checked,geminiDirectKey:$('geminiDirectKey').value.trim(),concurrency:Number($('concurrency').value),
       prefetch:Number($('prefetch').value),normalizeLoudness:$('normalizeLoudness').checked,skipMeta:$('skipMeta').checked,allowLlmFallback:$('allowLlmFallback').checked,injectPlan:$('injectPlan').value,sectionButtons:$('sectionButtons').checked,enableMixer:Boolean($('enableMixer')?.checked),
       extraVoices:$('extraVoices').value,ignoredTags:$('ignoredTags').value,autoSkipRules:$('autoSkipRules').checked,useStyle:$('useStyle').checked,auto:$('auto').checked,muteNarrator:Boolean(config.muteNarrator),enableSfx:$('enableSfx')?Boolean($('enableSfx').checked):(config.enableSfx!==false),enableAmbience:$('enableAmbience').checked,enableMusic:$('enableMusic').checked,loopMusic:$('loopMusic').checked,readAlong:$('readAlong').value,followNarration:$('followNarration').checked,actingIntensity:normalizeActingIntensity($('actingIntensity').value),freesoundApiKey:$('freesoundApiKey')?$('freesoundApiKey').value.trim():(config.freesoundApiKey||''),fishVoiceSource:$('fishVoiceSource').value,plannerMode:$('plannerMode')?$('plannerMode').value:resolvePlannerMode(config),useFastClassifier:$('plannerMode')?$('plannerMode').value==='heuristic':Boolean(config.useFastClassifier),useJev:$('plannerMode')?$('plannerMode').value==='jev':Boolean(config.useJev),jevApiKey:$('jevKey')?$('jevKey').value.trim():(config.jevApiKey||''),jevEndpoint:$('jevEndpoint')?$('jevEndpoint').value.trim():(config.jevEndpoint||'')},activeCharacterCard || {});
   }
@@ -7001,7 +7068,7 @@ export async function setup(ctx) {
     for(const name of ['allowLlmFallback','normalizeLoudness','skipMeta','sectionButtons','autoSkipRules'])$(name).checked=Boolean(config[name]);
     $('injectPlan').value=injectDelivery(config);
     $('prefetch').value=config.prefetch;
-    $('batchSpeech').checked=Boolean(config.batchSpeech);syncVoiceControls();
+    $('batchSpeech').checked=Boolean(config.batchSpeech);$('geminiDirect').checked=Boolean(config.geminiDirect);$('geminiDirectKey').value=config.geminiDirectKey || '';syncGeminiDirect();syncVoiceControls();
     updatePlannerVisibility();
     updateProviderVisibility();
   }
@@ -7014,7 +7081,7 @@ export async function setup(ctx) {
     for (const name of ['save','latest','load','testPlanner','add','reset','connection','connectionMode','apply'])if($(name))$(name).disabled=value;
     for (const name of ['planner','plannerMode','decisionConnection','fishVoiceSource','jevKey','jevEndpoint','styleParam','defaultAccent','apiBase','chunk','plannerTokens','extraVoices','useStyle','useFastClassifier','planJson','retention','allowLlmFallback','prefetch','normalizeLoudness','skipMeta','autoSkipRules','sectionButtons','enableSfx','enableAmbience','enableMusic','loopMusic','freesoundApiKey','testTts','importCast'])if($(name))$(name).disabled=value;
     updateTransport();
-    $('batchSpeech').disabled=value;if($('concurrency'))$('concurrency').disabled=value;
+    $('batchSpeech').disabled=value;$('geminiDirect').disabled=value;$('geminiDirectKey').disabled=value;if($('concurrency'))$('concurrency').disabled=value;
     for(const node of [...root.querySelectorAll('.et-cast-row input,.et-cast-row select,.et-cast-row button'),...$('npcPolicyRoot').querySelectorAll('input,select')])node.disabled=value;
     const narrator=castRows[0]?.row.querySelector('input');if(narrator && config.fixed[0]?.speaker==='Narrator')narrator.disabled=true;
     refreshDefaultControls();
@@ -8015,10 +8082,16 @@ export async function setup(ctx) {
     const keyed=detectProvider(request.segment.route)==='fish_audio'?{...request.segment,text:request.text}:request.segment;
     return passageKey(keyed,{...snapshot,defaultRoute:scope(snapshot)},request.connection,request.parameters);
   }
-  function nativeSpeakerLimit(connection){
+  function relaySpeakerLimit(connection){
     const capability=nativeProviders.find(item=>item.id===connection?.provider)?.capabilities?.multiSpeaker;
     return capability && (!capability.models || capability.models.includes(connection?.model))?capability.maxSpeakersByModel?.[connection.model] ?? capability.maxSpeakers:0;
   }
+  // Two-voice Gemini clips that Choir sends itself: only when the relay cannot, the option is on
+  // with a key, and the connection is Google AI Studio TTS on a model that takes two voices.
+  function directGemini(connection,c=config){
+    return Boolean(c?.geminiDirect && String(c.geminiDirectKey || '').trim() && connection?.provider==='google_tts' && geminiDialogueModel(connection.model) && relaySpeakerLimit(connection)<2);
+  }
+  function nativeSpeakerLimit(connection){return relaySpeakerLimit(connection) || (directGemini(connection)?2:0);}
   function groupedLimits(segment,route,snapshot){
     if(segment.unison){
       const limits=speechMembers(segment).map(member=>{
@@ -8069,7 +8142,8 @@ export async function setup(ctx) {
       if(new Set(voices.map(segment=>mixerVolume(1,segment.speaker,mixerState.channels))).size>1)reasons.push('Different channel volumes keep those voices in separate clips.');
       if(new Set(voices.map(segment=>playbackRateFor(segment.speaker))).size>1)reasons.push('Different character speeds keep those voices in separate clips.');
     }
-    const capability=maxSpeakers?`${name} can combine up to ${maxSpeakers} ${detectProvider(route)==='gemini'?'preset ':''}voices per call.${detectProvider(route)==='gemini'?' The narrator counts as a speaker.':''}`:`${name}'s Lumiverse relay advertises one voice per call; different assigned voices need separate calls.${detectProvider(route)==='gemini'?' Multi-speaker support must be installed on this Lumiverse server for the selected model; updating Choir alone cannot enable it.':''}`;
+    if(config.geminiDirect && !directGemini(connection) && relaySpeakerLimit(connection)<2)reasons.push(connection?.provider!=='google_tts'?'Two-voice Gemini calls work only with a Google AI Studio TTS connection.':!geminiDialogueModel(connection.model)?`Two-voice Gemini calls need Gemini 3.8 Flash TTS or Flash-Lite TTS; this connection uses ${connection.model || 'no model'}.`:'Two-voice Gemini calls need a Gemini API key.');
+    const capability=directGemini(connection)?`${name} combines up to 2 preset voices per call; Choir sends those calls itself to the connection's address. The narrator counts as a speaker.`:maxSpeakers?`${name} can combine up to ${maxSpeakers} ${detectProvider(route)==='gemini'?'preset ':''}voices per call.${detectProvider(route)==='gemini'?' The narrator counts as a speaker.':''}`:`${name}'s Lumiverse relay advertises one voice per call; different assigned voices need separate calls.${detectProvider(route)==='gemini'?' For two voices per call, tick Two-voice Gemini calls (Google AI Studio TTS on Gemini 3.8 Flash TTS or Flash-Lite TTS).':''}`;
     const explanation=[...new Set([...reasons,capability])].join(' ');
     node.title=explanation;node.textContent=`Grouping enabled. ${explanation}`;node.hidden=false;
     if(plan?.segments?.length){
@@ -9378,6 +9452,12 @@ export async function setup(ctx) {
   action.onClick(()=>tab.activate());
   unsubs.push(()=>action.destroy());
 
+  function syncGeminiDirect(){const field=$('geminiDirectKeyField');if(field)field.hidden=!$('geminiDirect').checked;}
+  // Two-voice calls only happen in grouped clips, so ticking the option also turns grouping on.
+  $('geminiDirect').addEventListener('change',()=>{
+    syncGeminiDirect();
+    if($('geminiDirect').checked && !$('batchSpeech').checked){$('batchSpeech').checked=true;$('batchSpeech').dispatchEvent(new document.defaultView.Event('change',{bubbles:true}));}
+  });
   $('enableSfx').addEventListener('change',syncSfxPlayback);
   $('enableAmbience').addEventListener('change',syncAmbiencePlayback);
   $('enableMusic').addEventListener('change',syncMusicPlayback);
@@ -9648,7 +9728,7 @@ export async function setup(ctx) {
     version: 1,
     isAvailable: () => !disposed,
     // Other extensions read the setup, never its credentials.
-    getConfig: () => {const {freesoundApiKey,jevApiKey,...shared}=structuredClone(config);return shared;},
+    getConfig: () => {const {freesoundApiKey,jevApiKey,geminiDirectKey,...shared}=structuredClone(config);return shared;},
     isNarratorMuted: () => speakerExcluded('Narrator'),
     setNarratorMuted: (muted) => {
       if (config) config.muteNarrator = Boolean(muted);

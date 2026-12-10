@@ -1,4 +1,4 @@
-import { geminiDialogueBody, musicMp3Header, injectionPrompt, stripInjectedPlan, skipRulePrompt, parseSkipRules, presetSkipDigest, presetDigestFor, parseCastRows, backendRequestKind, cardAnalysisRoles, reconcileCastDuplicates, castIdentityResolver, validateCastConfig, validatePlan, npcCastActor, parsePlanJson, resolvePlanReferences, castReply, speechSourceUnits, normalizeName, unisonSpeakers, fastClassifyPlan, resolvePlannerMode, soundCuePrompt, parseSoundCues, rankMusic, MUSIC_GENRES, skipCheckPrompt, parseSkipRows, skippedLines, DELIVERY_CONTEXT_RULES } from './core.js';
+import { geminiDialogueBody, geminiDialogueUrl, musicMp3Header, injectionPrompt, stripInjectedPlan, skipRulePrompt, parseSkipRules, presetSkipDigest, presetDigestFor, parseCastRows, backendRequestKind, cardAnalysisRoles, reconcileCastDuplicates, castIdentityResolver, validateCastConfig, validatePlan, npcCastActor, parsePlanJson, resolvePlanReferences, castReply, speechSourceUnits, normalizeName, unisonSpeakers, fastClassifyPlan, resolvePlannerMode, soundCuePrompt, parseSoundCues, rankMusic, MUSIC_GENRES, skipCheckPrompt, parseSkipRows, skippedLines, DELIVERY_CONTEXT_RULES } from './core.js';
 
 async function jevPost(url, headers, payload, signal) {
   signal?.throwIfAborted();
@@ -1384,21 +1384,23 @@ spindle.onFrontendMessage((message, userId, frontendSessionId) => {
       send({result:{base64:response.body,mimeType:(response.headers?.['content-type'] || 'audio/mpeg').split(';')[0]}}); return;
     }
     if (message.action === 'geminiDialogue') {
-      // A grouped Gemini clip with two voices, sent to Google with the user's own key because the
-      // Lumiverse relay only sends one voice per call. The audio parts come back as base64 PCM.
+      // A grouped Gemini clip with two voices, sent to the Google TTS connection's address (Google's
+      // API unless the connection names another) with the user's own key, because the Lumiverse
+      // relay only sends one voice per call. The audio parts come back as base64 PCM.
       const apiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
       if (!apiKey) throw new Error('Two-voice Gemini calls need a Gemini API key in Choir settings.');
       const model = String(input.model || '').trim().replace(/^models\//, '');
       const body = geminiDialogueBody(input.turns, { model, temperature: input.temperature, languageCode: input.languageCode });
       progress({ stage: 'waiting for Gemini speech' });
-      const response = await spindle.cors(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }, body: JSON.stringify(body)
+      const address = geminiDialogueUrl(input.apiUrl, model);
+      const response = await spindle.cors(`${address}?key=${encodeURIComponent(apiKey)}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
       });
       if (controller.signal.aborted) return;
       let data;
       try { data = typeof response?.body === 'string' ? JSON.parse(response.body) : response?.body; } catch { data = null; }
       if (!response || response.status < 200 || response.status >= 300) {
-        const detail = String(data?.error?.message || (typeof response?.body === 'string' ? response.body : '') || '').split(apiKey).join('[redacted]').slice(0, 300);
+        const detail = String(data?.error?.message || (typeof response?.body === 'string' ? response.body : '') || '').split(apiKey).join('[redacted]').split(encodeURIComponent(apiKey)).join('[redacted]').slice(0, 300);
         throw new Error(`Gemini HTTP ${response?.status ?? 'error'}${detail ? `: ${detail}` : ''}`);
       }
       const parts = (data?.candidates?.[0]?.content?.parts || []).map(part => part?.inlineData || part?.inline_data).filter(part => typeof part?.data === 'string' && part.data);
