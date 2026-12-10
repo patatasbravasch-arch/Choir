@@ -7,8 +7,9 @@ Captured from the real Freesound website on 27 October 2026:
 - `freesound-api-key-column.webp`: the credentials heading and column headings on that same page. The table contained no credentials when captured; the image does not depict a generated or masked key.
 
 The images were cropped to the relevant content, excluding account navigation,
-and encoded as lossless WebP. Decoded pixels were checked against the cropped
-PNG originals. The page content was not redrawn or modified. No credentials
+and encoded as WebP. They were first saved lossless and checked against the
+cropped PNG originals, then re-encoded at WebP quality 75 (about 87 KB instead
+of 463 KB) because the build embeds them in every page load. The page content was not redrawn or modified. No credentials
 were created, submitted, or exposed for these captures. API terms were left
 unchecked. The website can change after this capture date.
 
