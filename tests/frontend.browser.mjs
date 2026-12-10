@@ -25,6 +25,11 @@ test('frontend plans, persists NPCs, plays sequentially, stops, switches chat an
     constructor(url){this.url=url;this.paused=true;audios.push(this);}
     play(){this.paused=false;if(!blockAudio)setTimeout(()=>this.onended?.(),2);return Promise.resolve();}
     pause(){this.paused=true;}
+    // Choir loads upcoming clips early (preload 'auto'); list a player only once Choir starts using it, in play order.
+    get preload(){return this.preloadValue;}
+    set preload(value){this.preloadValue=value;const index=audios.indexOf(this);if(value==='auto' && index>=0){audios.splice(index,1);this.held=true;}}
+    get onended(){return this.endedHandler;}
+    set onended(handler){this.endedHandler=handler;if(handler && this.held){this.held=false;audios.push(this);}}
   }
   globalThis.Audio=FakeAudio;
   let activeTTS=0,peakTTS=0;
