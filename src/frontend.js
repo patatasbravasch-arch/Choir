@@ -574,6 +574,56 @@ export async function setup(ctx) {
     }
     return audioDatabase;
   }
+  // Freesound sounds are the same files in every chat. The last ones used stay on this device in
+  // their own database, so a reload or another chat starts them without a new search, Decision
+  // pick or download. Unused sounds leave after 30 days.
+  const SOUND_CACHE_KEPT=150,SOUND_CACHE_MS=30*86400000;let soundDatabase=null,soundKeys=null;
+  function openSoundDatabase(){
+    if(!globalThis.indexedDB)return Promise.reject(new Error('Device storage is unavailable.'));
+    soundDatabase??=new Promise((resolve,reject)=>{
+      const request=indexedDB.open('choir-sounds',1);
+      request.onupgradeneeded=()=>{if(!request.result.objectStoreNames.contains('sounds'))request.result.createObjectStore('sounds').createIndex('usedAt','usedAt');};
+      request.onsuccess=()=>{const db=request.result;db.onversionchange=()=>{db.close();soundDatabase=null;};db.onclose=()=>{soundDatabase=null;};resolve(db);};
+      request.onerror=()=>reject(request.error || new Error('Sound storage could not be opened.'));
+      request.onblocked=()=>reject(new Error('Sound storage is blocked by another tab.'));
+    }).catch(error=>{soundDatabase=null;throw error;});
+    return soundDatabase;
+  }
+  const soundTransaction=(db,mode,run)=>new Promise((resolve,reject)=>{
+    const transaction=db.transaction('sounds',mode),request=run(transaction.objectStore('sounds'));let result;
+    if(request)request.onsuccess=()=>{result=request.result;};
+    transaction.oncomplete=()=>resolve(result);transaction.onerror=transaction.onabort=()=>reject(transaction.error || new Error('Sound storage failed.'));
+  });
+  const lastingSoundKey=sourceKey=>audioNamespace?JSON.stringify([audioNamespace,sourceKey]):null;
+  // The kept keys are read once at start-up, so a sound that is not kept costs no lookup.
+  const soundKeysLoaded=globalThis.indexedDB?openSoundDatabase().then(db=>soundTransaction(db,'readonly',store=>store.getAllKeys())).then(keys=>{soundKeys=new Set(keys);}).catch(()=>{}):Promise.resolve();
+  async function lastingSound(sourceKey){
+    const key=lastingSoundKey(sourceKey);if(!key || !soundKeys?.has(key))return null;
+    try{
+      const db=await openSoundDatabase(),entry=await soundTransaction(db,'readonly',store=>store.get(key));
+      if(!(entry?.blob instanceof Blob) || !entry.blob.size || Date.now()-entry.usedAt>SOUND_CACHE_MS){soundKeys.delete(key);return null;}
+      // Use refreshes its age at most hourly, so playing a cached sound rarely writes.
+      if(Date.now()-entry.usedAt>3600000)void soundTransaction(db,'readwrite',store=>store.put({...entry,usedAt:Date.now()},key)).catch(()=>{});
+      return entry.blob;
+    }catch{return null;}
+  }
+  // A sound that failed to play or decode is not kept: the retry searches and downloads again.
+  function forgetSound(sourceKey){
+    const key=/^(?:sfx|ambience):/.test(String(sourceKey))?lastingSoundKey(sourceKey):null;if(!key)return;
+    soundKeys?.delete(key);void openSoundDatabase().then(db=>soundTransaction(db,'readwrite',store=>{store.delete(key);})).catch(()=>{});
+  }
+  async function keepSound(sourceKey,blob){
+    const key=lastingSoundKey(sourceKey);if(!key || !blob?.size)return;
+    try{
+      await soundKeysLoaded;const db=await openSoundDatabase(),now=Date.now();
+      await soundTransaction(db,'readwrite',store=>{
+        store.put({blob,usedAt:now},key);soundKeys?.add(key);
+        // Newest first: past the newest SOUND_CACHE_KEPT, or unused for 30 days, a sound is removed.
+        const cursor=store.index('usedAt').openKeyCursor(null,'prev');let seen=0;
+        cursor.onsuccess=()=>{const entry=cursor.result;if(!entry)return;if(++seen>SOUND_CACHE_KEPT || now-entry.key>SOUND_CACHE_MS){store.delete(entry.primaryKey);soundKeys?.delete(entry.primaryKey);}entry.continue();};
+      });
+    }catch{}
+  }
   // A request error bubbles to the transaction before transaction.error is
   // guaranteed to be populated. The event target always carries the request's
   // error, so use it first and never reject with null.
@@ -5418,7 +5468,7 @@ export async function setup(ctx) {
   $('freesoundApiKey').addEventListener('blur',()=>syncFreesoundKey());
   $('freesoundKeyChange')?.addEventListener('click',()=>{syncFreesoundKey(true);$('freesoundApiKey').focus();});
 
-  function dropVolatileSource(sourceKey){for(const cache of [foleyCache,paragraphAudioCache])for(const [key,entry] of cache)if(entry.sourceKey===sourceKey)cache.delete(key);}
+  function dropVolatileSource(sourceKey){for(const cache of [foleyCache,paragraphAudioCache])for(const [key,entry] of cache)if(entry.sourceKey===sourceKey)cache.delete(key);forgetSound(sourceKey);}
   // The story moment lets the backend's Decision model pick among Freesound's results.
   async function fetchFoleyAudio(seg, snapshot, signal) {
     // Scene assets are shared by Cue and full-message playback in this chat.
@@ -5431,6 +5481,7 @@ export async function setup(ctx) {
     const filter = sfx.filter || 'duration:[0.2 TO 4]';
     const sourceKey=`${seg.kind}:${foleyKey(sfx)}`,key=volatileKey(sourceKey,snapshot);
     return loadVolatileAudio(foleyCache,key,sourceKey,snapshot,signal,async()=>{
+    const kept=await lastingSound(sourceKey);signal.throwIfAborted();if(kept)return kept;
     const apiKey = snapshot.freesoundApiKey || $('freesoundApiKey')?.value?.trim() || '';
     if(!apiKey)throw new Error('Configure a Freesound API key in Playback → Soundscape');
     let previewUrl;
@@ -5452,6 +5503,7 @@ export async function setup(ctx) {
     signal.throwIfAborted();
     const audio=audioBytes(preview.base64,preview.mimeType);const blob=new Blob([audio.data],{type:audio.mimeType});
     if(!blob.size)throw new Error('Freesound returned an empty preview');
+    void keepSound(sourceKey,blob);
     return blob;
     },64);
   }

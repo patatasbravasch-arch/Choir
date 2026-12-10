@@ -5179,6 +5179,20 @@ test('Check each new preset automatically: off by default; on, an offer adds the
  }finally{await h.close();}
 });
 
+test('Freesound sounds stay on the device, so a reload plays them without a new search or download',async()=>{
+  const h=await harness();try{
+    await configureFoley(h);const text='Rain drummed on the roof.';
+    const searches=()=>h.requests.filter(request=>request.action==='freesound').length;
+    assert.equal((await globalThis.__CHOIR_API__.playParagraph({text})).played,1);
+    const first=searches(),downloads=h.state.bedFetches.length+h.state.previewFetches.length;assert.ok(first>0);
+    await new Promise(resolve=>setTimeout(resolve,50));
+    await h.reload();
+    assert.equal((await globalThis.__CHOIR_API__.playParagraph({text})).played,1);
+    assert.equal(searches(),first,'no new Freesound search');
+    assert.equal(h.state.bedFetches.length+h.state.previewFetches.length,downloads,'no new download');
+  }finally{await h.close();}
+});
+
 test('saved plans go to the backend\'s plan files, and a settings row moves there when first read',async()=>{
   const h=await harness();try{
     const planRows=()=>[...h.store.keys()].filter(key=>key.startsWith('plan:'));
