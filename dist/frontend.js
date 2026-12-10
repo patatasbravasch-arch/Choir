@@ -6942,6 +6942,7 @@ export async function setup(ctx) {
     planningSource=null;advancePlayback=null;skipAudio=null;generationPolicyChanged=null;activePlayback=null;currentSpeaker='';currentGroupLevel=null;currentGroupNames=[];mixerPlaybackSegments=null;
     currentAudio?.pause();finishAudio?.();currentAudio=null;finishAudio=null;
     if(objectUrl){URL.revokeObjectURL(objectUrl);objectUrl=null;}
+    clearPreparedAudio();
     audioReady=false;if(keepBed)pauseBeds(false);else if(keepMusic && continuousMusic()){stopBeds('ambience');pauseBeds(false);}else stopBeds();
     setBusy(false);renderMixer();if(show)status('Stopped.');
   }
@@ -7762,8 +7763,22 @@ export async function setup(ctx) {
     })().catch(error=>({gain:1,error})));
     return loudnessMeasurements.get(blob);
   }
+  // Upcoming clips get their player created and loading while the current clip plays, so the next line starts without a gap.
+  const preparedAudio=new Map(),PREPARED_AUDIO_LIMIT=6;let playingBlob=null;
+  function releasePreparedAudio(blob){
+    const entry=preparedAudio.get(blob);if(!entry)return;
+    preparedAudio.delete(blob);entry.audio.removeAttribute?.('src');URL.revokeObjectURL(entry.url);
+  }
+  function clearPreparedAudio(){for(const blob of [...preparedAudio.keys()])releasePreparedAudio(blob);}
+  function prepareAudio(blob){
+    if(!(blob instanceof Blob) || disposed || blob===playingBlob || preparedAudio.has(blob))return;
+    while(preparedAudio.size>=PREPARED_AUDIO_LIMIT)releasePreparedAudio(preparedAudio.keys().next().value);
+    const url=URL.createObjectURL(blob),audio=new Audio(url);audio.preload='auto';
+    preparedAudio.set(blob,{url,audio});
+  }
   function preparePlayback(blob,segment,snapshot){
     if(blob && snapshot.normalizeLoudness && !segment?.unison && !isBed(segment))void prepareLoudness(blob);
+    if(blob && !isBed(segment) && !speakerExcluded(segment?.speaker) && !(segment?.kind==='sfx' && config?.enableSfx===false))prepareAudio(blob);
     return blob;
   }
   function playbackLoudness(blob,signal){
@@ -7776,7 +7791,8 @@ export async function setup(ctx) {
   }
   async function playBlob(blob,signal,speaker='',offset=0,normalize=false,paused=false,track=null) {
     if(signal.aborted)throw abortError();
-    const url=URL.createObjectURL(blob);objectUrl=url;currentAudio=new Audio(url);
+    const prepared=preparedAudio.get(blob);if(prepared)preparedAudio.delete(blob);playingBlob=blob;
+    const url=prepared?.url || URL.createObjectURL(blob);objectUrl=url;currentAudio=prepared?.audio || new Audio(url);
     const audio=currentAudio,position=activePlayback;audioReady=false;currentSpeaker=speaker;
     const item=track?.items?.[track.index];currentGroupNames=item?.unison?item.unison.map(member=>member.speaker):item?.dialogue?item.turns.map(turn=>turn.speaker):[];
     const groupLevels=currentGroupNames.map(name=>mixerVolume(1,name,mixerState.channels));
@@ -7844,6 +7860,7 @@ export async function setup(ctx) {
       if(activePlayback===position && position && !ended)savePosition(audio.currentTime || 0);
       endGap();stopFollowing?.();audio.onloadedmetadata=null;audio.ontimeupdate=null;audio.ondurationchange=null;mediaSource?.disconnect();gain?.disconnect();
       audio.onplay=audio.onpause=null;audio.pause();if(currentAudio===audio){currentAudio=null;currentAudioSpeech=false;currentSpeedSpeaker='';skipAudio=null;currentGain=null;currentNormalize=1;audioReady=false;currentSpeaker='';currentGroupLevel=null;currentGroupNames=[];renderPlaybackState();}syncPlayedAudio();
+      if(playingBlob===blob)playingBlob=null;
       URL.revokeObjectURL(url);if(objectUrl===url)objectUrl=null;
     }
   }
