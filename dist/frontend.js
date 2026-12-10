@@ -4473,10 +4473,15 @@ export async function setup(ctx) {
   function openRecordingDatabase(){
     if(!audioDatabase){
       const opening=new Promise((resolve,reject)=>{
-        const request=indexedDB.open('choir-recordings',2);
+        const request=indexedDB.open('choir-recordings',3);
         let settled=false;
         const fail=error=>{if(settled)return;settled=true;reject(error);};
-        request.onupgradeneeded=()=>{for(const name of ['recordings','recording-state'])if(!request.result.objectStoreNames.contains(name))request.result.createObjectStore(name);};
+        request.onupgradeneeded=()=>{
+          for(const name of ['recordings','recording-state'])if(!request.result.objectStoreNames.contains(name))request.result.createObjectStore(name);
+          // Only timed recordings carry a numeric expiresAt, so cleanup can find expired keys without reading any audio.
+          const recordings=request.transaction.objectStore('recordings');
+          if(!recordings.indexNames.contains('expiresAt'))recordings.createIndex('expiresAt','expiresAt');
+        };
         request.onsuccess=()=>{if(settled){try{request.result.close();}catch{}return;}settled=true;resolve(request.result);};
         request.onerror=()=>fail(request.error || new Error('Device audio storage could not be opened.'));
         request.onblocked=()=>fail(new Error('Close other Lumiverse tabs to enable recording storage.'));
@@ -4497,14 +4502,31 @@ export async function setup(ctx) {
   // guaranteed to be populated. The event target always carries the request's
   // error, so use it first and never reject with null.
   const recordingFailure=(event,fallback)=>event?.target?.error || event?.target?.transaction?.error || event?.currentTarget?.error || fallback;
-  function runRecordingTransaction(db,operation,key,value){
+  // Keys are JSON [namespace,chat,message], so one chat's recordings share a string prefix.
+  const keyPrefixRange=parts=>{const prefix=`${JSON.stringify(parts).slice(0,-1)},`;return IDBKeyRange.bound(prefix,`${prefix}\uffff`);};
+  // Reads only the expiry index in a read-only transaction: no audio is loaded and writers are not blocked.
+  function expiredRecordingKeys(db){
     return new Promise((resolve,reject)=>{
-      const transaction=db.transaction(['recordings','recording-state'],'readwrite');
+      const transaction=db.transaction('recordings','readonly'),keys=[],namespace=keyPrefixRange([audioNamespace]);
+      const request=transaction.objectStore('recordings').index('expiresAt').openKeyCursor(IDBKeyRange.upperBound(Date.now()));
+      request.onsuccess=()=>{const cursor=request.result;if(!cursor)return;if(namespace.includes(cursor.primaryKey))keys.push(cursor.primaryKey);cursor.continue();};
+      transaction.oncomplete=()=>resolve(keys);
+      transaction.onerror=event=>reject(recordingFailure(event,new Error('Recording storage cleanup failed.')));
+      transaction.onabort=event=>reject(recordingFailure(event,new Error('Recording storage cleanup failed.')));
+    });
+  }
+  // A lookup that finds nothing to repair resolves with this in read-only mode; the caller retries it read-write.
+  const NEEDS_WRITE=Symbol('needs write');
+  function runRecordingTransaction(db,operation,key,value,mode='readwrite'){
+    return new Promise((resolve,reject)=>{
+      const transaction=db.transaction(['recordings','recording-state'],mode);
       const store=transaction.objectStore('recordings'),state=transaction.objectStore('recording-state');
       let result,failure;const sessionChanges=new Map(),invalidatedKeys=new Set();
       const stateKey=(kind,recordKey)=>JSON.stringify([kind,...JSON.parse(recordKey).slice(0,kind==='generation'?3:2)]);
       const guard=callback=>(...args)=>{try{callback(...args);}catch(error){failure=error;transaction.abort();}};
+      let needsWrite=false;
       const remove=recordKey=>{
+        if(mode==='readonly'){needsWrite=true;return;}
         invalidatedKeys.add(recordKey);
         store.delete(recordKey);sessionChanges.set(recordKey,null);
         const marker=stateKey('generation',recordKey),request=state.get(marker);
@@ -4563,7 +4585,14 @@ export async function setup(ctx) {
           if(audioExpired(record)){remove(recordKey);return;}
           inspect(recordKey,(existing,stamp)=>put(recordKey,record,existing,stamp,{retention:value.retention},true));
         };
-        const cursorRequest=store.openCursor();
+        if(operation==='prune'){
+          // value lists the keys the expiry index found; each is checked again here in case its policy changed.
+          let remaining=value.length;
+          const finish=guard(()=>{for(const [sessionKey,record] of sessionAudio){const identity=JSON.parse(sessionKey);if(identity[0]===audioNamespace && audioExpired(record))sessionChanges.set(sessionKey,null);}});
+          if(!remaining)finish();
+          for(const recordKey of value){const request=store.get(recordKey);request.onsuccess=guard(()=>{if(audioExpired(request.result))remove(recordKey);if(!--remaining)finish();});}
+        }else{
+        const cursorRequest=store.openCursor(keyPrefixRange([audioNamespace,targetChat]));
         cursorRequest.onsuccess=guard(()=>{
           const cursor=cursorRequest.result;
           if(cursor){
@@ -4581,11 +4610,11 @@ export async function setup(ctx) {
             if(operation==='listChat' && identity[1]===targetChat && !seen.has(sessionKey) && !audioExpired(record) && record.playedAudio?.blob?.size)result.push(identity[2]);
             else if(operation==='deleteChat' && identity[1]===targetChat)sessionChanges.set(sessionKey,null);
             else if(operation==='policy' && identity[1]===targetChat && !seen.has(sessionKey))policyRecord(sessionKey,record);
-            else if(operation==='prune' && audioExpired(record))sessionChanges.set(sessionKey,null);
           }
         });
+        }
       }
-      transaction.oncomplete=()=>{for(const [sessionKey,record] of sessionChanges)if(record)sessionAudio.set(sessionKey,record);else sessionAudio.delete(sessionKey);if(operation!=='delete')for(const key of invalidatedKeys)invalidateRecordingAudio(key);if(failure)reject(failure);else resolve(result);};
+      transaction.oncomplete=()=>{if(needsWrite){resolve(NEEDS_WRITE);return;}for(const [sessionKey,record] of sessionChanges)if(record)sessionAudio.set(sessionKey,record);else sessionAudio.delete(sessionKey);if(operation!=='delete')for(const key of invalidatedKeys)invalidateRecordingAudio(key);if(failure)reject(failure);else resolve(result);};
       transaction.onerror=event=>reject(failure || recordingFailure(event,new Error('Recording storage failed.')));
       transaction.onabort=event=>reject(failure || recordingFailure(event,new Error('Recording storage failed.')));
     });
@@ -4596,23 +4625,21 @@ export async function setup(ctx) {
   }
   // Only the selected retention policy may end a recording's life. Indefinite
   // audio (expiresAt === null) and unexpired timed audio are never removed here.
-  function purgeExpiredRecordings(db,keepKey){
+  async function purgeExpiredRecordings(db,keepKey){
+    const expired=(await expiredRecordingKeys(db)).filter(recordKey=>recordKey!==keepKey && !recordingInUse(recordKey));
+    if(!expired.length)return 0;
     return new Promise((resolve,reject)=>{
       const transaction=db.transaction(['recordings','recording-state'],'readwrite');
       const store=transaction.objectStore('recordings'),state=transaction.objectStore('recording-state'),removedKeys=[];
       let removed=0;
-      const request=store.openCursor();
-      request.onsuccess=()=>{
-        const cursor=request.result;
-        if(cursor){
-          let identity;try{identity=JSON.parse(cursor.key);}catch{}
-          if(identity?.[0]===audioNamespace && cursor.key!==keepKey && !recordingInUse(cursor.key) && audioExpired(cursor.value)){
-            store.delete(cursor.key);removedKeys.push(cursor.key);removed++;
-            const marker=JSON.stringify(['generation',...identity]),generation=state.get(marker);generation.onsuccess=()=>state.put((generation.result || 0)+1,marker);
-          }
-          cursor.continue();
-        }
-      };
+      for(const recordKey of expired){
+        const request=store.get(recordKey);
+        request.onsuccess=()=>{
+          if(!audioExpired(request.result))return;
+          store.delete(recordKey);removedKeys.push(recordKey);removed++;
+          const marker=JSON.stringify(['generation',...JSON.parse(recordKey)]),generation=state.get(marker);generation.onsuccess=()=>state.put((generation.result || 0)+1,marker);
+        };
+      }
       transaction.oncomplete=()=>{for(const key of removedKeys){sessionAudio.delete(key);invalidateRecordingAudio(key);}resolve(removed);};
       transaction.onerror=event=>reject(recordingFailure(event,new Error('Recording storage cleanup failed.')));
       transaction.onabort=event=>reject(recordingFailure(event,new Error('Recording storage cleanup failed.')));
@@ -4655,7 +4682,21 @@ export async function setup(ctx) {
       if(operation==='put' && !audioExpired(value)){sessionAudio.set(key,value);if(value.retention==='session')return value;}
       throw error;
     }
-    try{return await runRecordingTransaction(db,operation,key,value);}
+    const run=async()=>{
+      if(operation==='prune'){
+        const expired=await expiredRecordingKeys(db);
+        // Nothing expired on the device or in this session: no write lock is taken.
+        if(!expired.length && ![...sessionAudio].some(([sessionKey,record])=>JSON.parse(sessionKey)[0]===audioNamespace && audioExpired(record)))return;
+        return runRecordingTransaction(db,operation,key,expired);
+      }
+      if(['get','begin','listChat'].includes(operation)){
+        // Lookups read without a write lock; only one that must remove stale audio retries read-write.
+        const result=await runRecordingTransaction(db,operation,key,value,'readonly');
+        if(result!==NEEDS_WRITE)return result;
+      }
+      return runRecordingTransaction(db,operation,key,value);
+    };
+    try{return await run();}
     catch(error){
       error ||= new Error('Recording storage failed.');
       if(error?.name==='InvalidStateError' || error?.name==='TransactionInactiveError'){
@@ -4663,7 +4704,7 @@ export async function setup(ctx) {
         // disabling saved audio for the rest of the session.
         audioDatabaseHandle=null;audioDatabase=null;
         db=await openRecordingDatabase();
-        return runRecordingTransaction(db,operation,key,value);
+        return run();
       }
       if(operation==='put' && error?.name==='QuotaExceededError'){
         let removed=0;
@@ -4788,7 +4829,7 @@ export async function setup(ctx) {
     range.ondblclick=()=>change(100,true);
     number.oninput=()=>{if(number.value.trim() && Number.isFinite(Number(number.value)))change(Number(number.value),true);};
     number.onblur=sync;number.onkeydown=event=>{if(event.key==='Enter'){event.preventDefault();number.blur();}};
-    minus.onclick=()=>change(percent-5,true);plus.onclick=()=>change(percent+5,true);root.setVolumeMaximum=(maximum,value)=>{maxVolume=maximum;maxPercent=maximum*100;range.max=String(maximum);number.max=String(maxPercent);percent=Math.max(0,Math.min(maxPercent,Math.round(value*100)));sync();};sync();return root;
+    minus.onclick=()=>change(percent-5,true);plus.onclick=()=>change(percent+5,true);root.setValue=next=>{const value=Math.max(0,Math.min(maxPercent,Math.round(Number(next)*100)));if(Number.isFinite(value) && value!==percent){percent=value;sync();}};root.setVolumeMaximum=(maximum,value)=>{maxVolume=maximum;maxPercent=maximum*100;range.max=String(maximum);number.max=String(maxPercent);percent=Math.max(0,Math.min(maxPercent,Math.round(value*100)));sync();};sync();return root;
   }
   const masterLabel=document.createElement('div');masterLabel.className='cm-master';masterLabel.textContent='Master';
   const masterReadout=document.createElement('span');masterReadout.className='cm-percent';masterReadout.setAttribute('aria-hidden','true');const masterVolume=makeMixerVolume('Master',mixerState.master,masterReadout,value=>{mixerState.master=value;applyVolume();},mixerState.volumeLimits.master);masterLabel.append(masterVolume,masterReadout);
@@ -4906,7 +4947,7 @@ export async function setup(ctx) {
   $('drawerAutoPlan').onchange=()=>run(toggleAutoPlan);
   $('drawerDownload').onclick=()=>{const latest=latestReply();if(latest)run(()=>downloadSpeech(latest.id));};
   $('downloadAll').onclick=()=>run(downloadAllSpeech);
-  mixerPlay.onclick=()=>{if(voiceGapHold){voiceGapHold.paused?voiceGapHold.resume():voiceGapHold.pause();pauseBeds(voiceGapHold.paused);updateTransport();return;}if(currentAudio){if(currentAudio.paused){currentAudio.play().then(updateTransport).catch(e=>status(e.message,true));pauseBeds(false);}else{currentAudio.pause();pauseBeds(true);updateTransport();}}else if(!busy && !controller){mixerPlay.disabled=true;status('Loading playback…');run(async()=>{const latest=latestReply();if(!latest)throw new Error('No assistant reply in the active chat.');if(plan && planSource?.chatId===chatId && planSource.messageId===latest.id && sameSpeech(planSource.content,ctx.messages.getContent(latest.id)))await play({resume:true});else await playMessage(latest.id);});}};
+  mixerPlay.onclick=()=>{if(voiceGapHold){voiceGapHold.paused?voiceGapHold.resume():voiceGapHold.pause();pauseBeds(voiceGapHold.paused);updateTransport();return;}if(currentAudio){if(currentAudio.paused){currentAudio.play().then(updateTransport).catch(e=>status(e.message,true));pauseBeds(false);}else{currentAudio.pause();if(activePlayback)savePosition(currentAudio.currentTime || 0);pauseBeds(true);updateTransport();}}else if(!busy && !controller){mixerPlay.disabled=true;status('Loading playback…');run(async()=>{const latest=latestReply();if(!latest)throw new Error('No assistant reply in the active chat.');if(plan && planSource?.chatId===chatId && planSource.messageId===latest.id && sameSpeech(planSource.content,ctx.messages.getContent(latest.id)))await play({resume:true});else await playMessage(latest.id);});}};
   const mixerPlanLatest=document.createElement('button');mixerPlanLatest.type='button';mixerPlanLatest.dataset.choirAction='plan-latest';mixerPlanLatest.innerHTML=ICON_PLAN;mixerPlanLatest.title='Plan latest reply without starting audio';mixerPlanLatest.setAttribute('aria-label','Plan latest reply');mixerPlanLatest.onclick=()=>run(planLatest);
   const mixerNext=document.createElement('button');mixerNext.type='button';mixerNext.innerHTML=ICON_NEXT;mixerNext.title='Next spoken block';mixerNext.setAttribute('aria-label','Next spoken block');mixerNext.disabled=true;mixerNext.onclick=()=>advancePlayback?.();
   const mixerPrevious=document.createElement('button');mixerPrevious.type='button';mixerPrevious.innerHTML=ICON_PREVIOUS;mixerPrevious.title='Previous spoken block';mixerPrevious.setAttribute('aria-label','Previous spoken block');mixerPrevious.disabled=true;mixerPrevious.onclick=()=>advancePlayback?.(-1);
@@ -5211,7 +5252,70 @@ export async function setup(ctx) {
     hold.run();
     return hold;
   }
-  let mixerRowsSignature='';
+  // The channel rows are rebuilt only when their structure changes: the speakers, the volume limits
+  // or the speed sliders. Everything else (active speaker, mute and no-voice icons, levels, tabs)
+  // is updated in place, so clip changes and saved edits no longer rebuild every slider.
+  let mixerRowsSignature='',shownSpeaker,mixerEmpty=null;
+  const mixerRows=[],mixerTabs=new Map();
+  const setAttr=(node,name,value)=>{if(node.getAttribute(name)!==value)node.setAttribute(name,value);};
+  function mixerChannel(speaker){
+    if(!Object.hasOwn(mixerState.channels,speaker))Object.defineProperty(mixerBaseline.channels,speaker,{value:{volume:1,mute:false},writable:true,enumerable:true,configurable:true});
+    const channel=Object.hasOwn(mixerState.channels,speaker)?mixerState.channels[speaker]:{volume:Math.min(1,mixerState.volumeLimits.voices),mute:false};channel.volume=Math.min(channel.volume,mixerState.volumeLimits.voices);
+    if(!Object.hasOwn(mixerState.channels,speaker))Object.defineProperty(mixerState.channels,speaker,{value:channel,writable:true,enumerable:true,configurable:true});
+    return channel;
+  }
+  function makeVoiceRow(doc,speaker){
+    const row=doc.createElement('div');row.className='cm-channel';row.dataset.speaker=speaker;row.dataset.kind='voice';row.dataset.channelGroup='cast';
+    const name=doc.createElement('span');name.className='cm-channel-name';name.textContent=speaker;name.title=speaker;
+    const head=doc.createElement('div');head.className='cm-channel-head';
+    const dot=doc.createElement('span');dot.className='cm-channel-dot';dot.setAttribute('aria-hidden','true');
+    const readout=doc.createElement('span');readout.className='cm-percent';readout.setAttribute('aria-hidden','true');head.append(dot,name,readout);
+    const controls=doc.createElement('div');controls.className='cm-channel-controls';
+    const volume=makeMixerVolume(speaker,mixerChannel(speaker).volume,readout,value=>{mixerChannel(speaker).volume=value;applyVolume();updateGroupingStatus();if(config?.batchSpeech)refreshSectionControls();},mixerState.volumeLimits.voices);
+    const silent=doc.createElement('button');silent.type='button';silent.className='cm-toggle';silent.dataset.kind='silent';silent.setAttribute('aria-label',`${speaker} silent`);silent.title='Silent: mute playback. Audio can still be generated and cached.';
+    silent.onclick=()=>{const channel=mixerChannel(speaker);channel.mute=!channel.mute;applyVolume();renderMixer();if(config?.batchSpeech)refreshSectionControls();persistMixer();};
+    controls.append(volume);head.append(silent);
+    const noVoice=doc.createElement('button');noVoice.type='button';noVoice.className='cm-toggle';noVoice.dataset.kind='no-voice';noVoice.setAttribute('aria-label',`${speaker} no voice`);noVoice.title='No voice: skip this character, including cached playback. No new audio is generated; text and saved audio stay available.';noVoice.onclick=()=>run(()=>setSpeakerExcluded(speaker,!speakerExcluded(speaker)));head.append(noVoice);
+    row.append(head,controls);
+    if(mixerState.layout.voiceSpeeds){
+      const speed=makeMixerTuning(`${speaker} speed in mixer`,{...SPEED_CONTROL,max:mixerState.speedSliderMax,title:SPEED_TITLE,onValue:value=>{stretchSpeedSlider(value);mixerChannel(speaker).speed=value;paintSpeakerSpeeds();applyPlaybackRate();refreshSpeechGrouping();},onCommit:saveMixerValue,onReset:()=>followMasterSpeed(speaker)});
+      const tuning=mixerTuningRow('Speed',speed),followButton=document.createElement('button');tuning.classList.add('cm-channel-speed');followButton.type='button';followButton.className='cm-use-global';followButton.textContent='Use global';followButton.onclick=()=>followMasterSpeed(speaker);tuning.append(followButton);speakerSpeedRows.push({speaker,speed,followButton,inMixer:true});row.append(tuning);
+    }
+    let muted,excluded;
+    return {row,
+      active:()=>currentSpeaker===speaker || currentGroupNames.includes(speaker),
+      update(){
+        const channel=mixerChannel(speaker),isMuted=Boolean(channel.mute),isExcluded=speakerExcluded(speaker);
+        if(muted!==isMuted){muted=isMuted;silent.innerHTML=isMuted?ICON_MUTED:ICON_SOUND;silent.setAttribute('aria-pressed',String(isMuted));}
+        if(excluded!==isExcluded){excluded=isExcluded;row.dataset.noVoice=String(isExcluded);noVoice.innerHTML=isExcluded?ICON_MIC_OFF:ICON_MIC;noVoice.setAttribute('aria-pressed',String(isExcluded));}
+        volume.setValue(channel.volume);
+      }};
+  }
+  function makeSceneRow(doc,kind,name){
+    const row=doc.createElement('div');row.className='cm-channel';row.dataset.kind=kind;row.dataset.speaker=name;row.dataset.channelGroup='scene';
+    const head=doc.createElement('div');head.className='cm-channel-head';const dot=doc.createElement('span');dot.className='cm-channel-dot';dot.setAttribute('aria-hidden','true');
+    const label=doc.createElement('span');label.className='cm-channel-name';label.textContent=name;
+    const readout=doc.createElement('span');readout.className='cm-percent';readout.setAttribute('aria-hidden','true');head.append(dot,label,readout);
+    const controls=doc.createElement('div');controls.className='cm-channel-controls';const volume=makeMixerVolume(name,mixerState[kind],readout,value=>{mixerState[kind]=value;applyVolume();},mixerState.volumeLimits[kind]);
+    controls.append(volume);row.append(head,controls);
+    const isEnabled=()=>kind==='sfx'?config?.enableSfx!==false:kind==='ambience'?config?.enableAmbience!==false:config?.enableMusic===true;
+    return {row,
+      active:()=>kind==='sfx' && currentSpeaker==='SFX',
+      update(){
+        const enabled=String(isEnabled());
+        if(row.dataset.enabled!==enabled){row.dataset.enabled=enabled;row.title=enabled==='true'?`${name} is on.`:`${name} is off. Use its button above to turn it on.`;}
+        volume.setValue(mixerState[kind]);
+      }};
+  }
+  // Clip start and end only change who is speaking, so they skip the full mixer render.
+  function renderPlaybackState(){
+    updateNextControls();
+    if(shownSpeaker!==currentSpeaker){
+      shownSpeaker=currentSpeaker;
+      if(currentSpeaker){const prefix=speakerLabel.ownerDocument.createElement('span');prefix.className='cm-sr-only';prefix.textContent='Speaking: ';speakerLabel.replaceChildren(prefix,currentSpeaker);}else speakerLabel.textContent='Ready to play';
+    }
+    for(const entry of mixerRows)setAttr(entry.row,'aria-current',String(entry.active()));
+  }
   function renderMixer(){
     const doc=root?.ownerDocument || (typeof document!=='undefined'?document:null);
     if(!doc)return;
@@ -5219,64 +5323,41 @@ export async function setup(ctx) {
     refreshAutoPlanControls();
     syncVoiceControls();
     const focused=doc.activeElement,focusLabel=channelsRoot.contains(focused)?focused.getAttribute('aria-label'):null,focusTabKey=channelTabs.contains(focused)?focused.dataset.channelKey:null,scrollTop=channelsRoot.scrollTop;
-    updateNextControls();
     const speakers=new Set((mixerPlaybackSegments ?? plan?.segments ?? []).flatMap(speechMembers).filter(segment=>!segment.kind && segment.speaker).map(segment=>segment.speaker));
-    // The channel rows are rebuilt only when something they show changed. Every saved edit calls
-    // renderMixer, so typing in an unrelated field (a base style, an alias) used to rebuild the
-    // whole panel on each keystroke, also while the mixer was collapsed.
-    const channelState=speaker=>{const channel=Object.hasOwn(mixerState.channels,speaker)?mixerState.channels[speaker]:null;return [speaker,channel?.volume ?? null,Boolean(channel?.mute),channel?.speed ?? null,speakerExcluded(speaker),currentSpeaker===speaker || currentGroupNames.includes(speaker)];};
-    const signature=JSON.stringify([[...speakers].map(channelState),currentSpeaker,mixerState.volumeLimits,mixerState.layout.voiceSpeeds,mixerState.speedSliderMax,mixerState.sfx,mixerState.ambience,mixerState.music,config?.enableSfx!==false,config?.enableAmbience!==false,config?.enableMusic===true,mixerState.channelGroup,mixerState.channelTab]);
-    if(signature===mixerRowsSignature && channelsRoot.childElementCount){paintSpeakerSpeeds();positionMixer();return;}
-    mixerRowsSignature=signature;
-    channelsRoot.replaceChildren();speakerLabel.replaceChildren();
-    if(currentSpeaker){const prefix=doc.createElement('span');prefix.className='cm-sr-only';prefix.textContent='Speaking: ';speakerLabel.append(prefix,doc.createTextNode(currentSpeaker));}else speakerLabel.textContent='Ready to play';
-    for(const speaker of speakers){
-      if(!Object.hasOwn(mixerState.channels,speaker))Object.defineProperty(mixerBaseline.channels,speaker,{value:{volume:1,mute:false},writable:true,enumerable:true,configurable:true});
-      const channel=Object.hasOwn(mixerState.channels,speaker)?mixerState.channels[speaker]:{volume:Math.min(1,mixerState.volumeLimits.voices),mute:false};channel.volume=Math.min(channel.volume,mixerState.volumeLimits.voices);Object.defineProperty(mixerState.channels,speaker,{value:channel,writable:true,enumerable:true,configurable:true});
-      const row=doc.createElement('div');row.className='cm-channel';row.dataset.speaker=speaker;row.dataset.kind='voice';row.dataset.channelGroup='cast';row.dataset.noVoice=String(speakerExcluded(speaker));
-      row.setAttribute('aria-current',String(currentSpeaker===speaker || currentGroupNames.includes(speaker)));const name=doc.createElement('span');name.className='cm-channel-name';name.textContent=speaker;name.title=speaker;
-      const head=doc.createElement('div');head.className='cm-channel-head';
-      const dot=doc.createElement('span');dot.className='cm-channel-dot';dot.setAttribute('aria-hidden','true');
-      const readout=doc.createElement('span');readout.className='cm-percent';readout.setAttribute('aria-hidden','true');head.append(dot,name,readout);
-      const controls=doc.createElement('div');controls.className='cm-channel-controls';
-      const volume=makeMixerVolume(speaker,channel.volume,readout,value=>{channel.volume=value;applyVolume();updateGroupingStatus();if(config?.batchSpeech)refreshSectionControls();},mixerState.volumeLimits.voices);
-      const silent=doc.createElement('button');silent.type='button';silent.className='cm-toggle';silent.dataset.kind='silent';silent.innerHTML=channel.mute?ICON_MUTED:ICON_SOUND;silent.setAttribute('aria-label',`${speaker} silent`);silent.setAttribute('aria-pressed',String(Boolean(channel.mute)));silent.title='Silent: mute playback. Audio can still be generated and cached.';silent.onclick=()=>{channel.mute=!channel.mute;applyVolume();renderMixer();if(config?.batchSpeech)refreshSectionControls();persistMixer();};
-      controls.append(volume);head.append(silent);
-      const noVoice=doc.createElement('button');noVoice.type='button';noVoice.className='cm-toggle';noVoice.dataset.kind='no-voice';noVoice.innerHTML=speakerExcluded(speaker)?ICON_MIC_OFF:ICON_MIC;noVoice.setAttribute('aria-label',`${speaker} no voice`);noVoice.setAttribute('aria-pressed',String(speakerExcluded(speaker)));noVoice.title='No voice: skip this character, including cached playback. No new audio is generated; text and saved audio stay available.';noVoice.onclick=()=>run(()=>setSpeakerExcluded(speaker,!speakerExcluded(speaker)));head.append(noVoice);
-      row.append(head,controls);
-      if(mixerState.layout.voiceSpeeds){
-        const speed=makeMixerTuning(`${speaker} speed in mixer`,{...SPEED_CONTROL,max:mixerState.speedSliderMax,title:SPEED_TITLE,onValue:value=>{stretchSpeedSlider(value);channel.speed=value;paintSpeakerSpeeds();applyPlaybackRate();refreshSpeechGrouping();},onCommit:saveMixerValue,onReset:()=>followMasterSpeed(speaker)});
-        const tuning=mixerTuningRow('Speed',speed),followButton=document.createElement('button');tuning.classList.add('cm-channel-speed');followButton.type='button';followButton.className='cm-use-global';followButton.textContent='Use global';followButton.onclick=()=>followMasterSpeed(speaker);tuning.append(followButton);speakerSpeedRows.push({speaker,speed,followButton,inMixer:true});row.append(tuning);
-      }
-      channelsRoot.append(row);
+    const signature=JSON.stringify([[...speakers],mixerState.volumeLimits,mixerState.layout.voiceSpeeds,mixerState.speedSliderMax]);
+    if(signature!==mixerRowsSignature || !mixerRows.length){
+      mixerRowsSignature=signature;
+      for(const entry of mixerRows)entry.row.remove();mixerRows.length=0;
+      for(const speaker of speakers)mixerRows.push(makeVoiceRow(doc,speaker));
+      for(const [kind,name] of [['sfx','SFX'],['ambience','Ambience'],['music','Music']])mixerRows.push(makeSceneRow(doc,kind,name));
+      channelsRoot.prepend(...mixerRows.map(entry=>entry.row));
     }
-    for(const [kind,name,enabled] of [['sfx','SFX',config?.enableSfx!==false],['ambience','Ambience',config?.enableAmbience!==false],['music','Music',config?.enableMusic===true]]){
-      const row=doc.createElement('div');row.className='cm-channel';row.dataset.kind=kind;row.dataset.speaker=name;row.dataset.channelGroup='scene';row.dataset.enabled=String(enabled);row.title=enabled?`${name} is on.`:`${name} is off. Use its button above to turn it on.`;row.setAttribute('aria-current',String(kind==='sfx' && currentSpeaker==='SFX'));
-      const head=doc.createElement('div');head.className='cm-channel-head';const dot=doc.createElement('span');dot.className='cm-channel-dot';dot.setAttribute('aria-hidden','true');
-      const label=doc.createElement('span');label.className='cm-channel-name';label.textContent=name;
-      const readout=doc.createElement('span');readout.className='cm-percent';readout.setAttribute('aria-hidden','true');head.append(dot,label,readout);
-      const controls=doc.createElement('div');controls.className='cm-channel-controls';const volume=makeMixerVolume(name,mixerState[kind],readout,value=>{mixerState[kind]=value;applyVolume();},mixerState.volumeLimits[kind]);
-      controls.append(volume);row.append(head,controls);channelsRoot.append(row);
-    }
-    const rows=[...channelsRoot.querySelectorAll('.cm-channel')],groups=[['cast','Cast'],['scene','Scene audio']],keys=groups.map(([key])=>key);
+    for(const entry of mixerRows)entry.update();
+    renderPlaybackState();
+    const groups=[['cast','Cast'],['scene','Scene audio']],keys=groups.map(([key])=>key);
     const legacySpeaker=mixerState.channelTab?.startsWith('voice:')?mixerState.channelTab.slice(6):'';
     const selected=keys.includes(mixerState.channelGroup)?mixerState.channelGroup:['main','npcs'].includes(mixerState.channelGroup) || legacySpeaker?'cast':mixerState.channelTab?'scene':'cast';
-    mixerState.channelGroup=selected;channelTabs.replaceChildren();
+    mixerState.channelGroup=selected;
     groups.forEach(([key,label],index)=>{
-      const active=key===selected,tabId=`${levelsBody.id}-tab-${key}`;
-      const tab=doc.createElement('button');tab.type='button';tab.className='cm-channel-tab';tab.id=tabId;tab.dataset.channelKey=key;tab.setAttribute('role','tab');tab.setAttribute('aria-label',label);tab.setAttribute('aria-controls',channelsRoot.id);tab.setAttribute('aria-selected',String(active));tab.tabIndex=active?0:-1;tab.textContent=label;
-      const select=next=>{mixerState.channelGroup=keys[next];levelsBody.scrollTop=0;channelsRoot.scrollTop=0;renderMixer();void persistMixer();};tab.onclick=()=>select(index);
-      tab.onkeydown=event=>{const next=event.key==='ArrowRight'?(index+1)%groups.length:event.key==='ArrowLeft'?(index+groups.length-1)%groups.length:event.key==='Home'?0:event.key==='End'?groups.length-1:null;if(next===null)return;event.preventDefault();select(next);channelTabs.children[next]?.focus({preventScroll:true});};
-      if(active)channelsRoot.setAttribute('aria-labelledby',tabId);
-      channelTabs.append(tab);
+      const tabId=`${levelsBody.id}-tab-${key}`;let tab=mixerTabs.get(key);
+      if(!tab){
+        tab=doc.createElement('button');tab.type='button';tab.className='cm-channel-tab';tab.id=tabId;tab.dataset.channelKey=key;tab.setAttribute('role','tab');tab.setAttribute('aria-label',label);tab.setAttribute('aria-controls',channelsRoot.id);tab.textContent=label;
+        const select=next=>{mixerState.channelGroup=keys[next];levelsBody.scrollTop=0;channelsRoot.scrollTop=0;renderMixer();void persistMixer();};tab.onclick=()=>select(index);
+        tab.onkeydown=event=>{const next=event.key==='ArrowRight'?(index+1)%groups.length:event.key==='ArrowLeft'?(index+groups.length-1)%groups.length:event.key==='Home'?0:event.key==='End'?groups.length-1:null;if(next===null)return;event.preventDefault();select(next);channelTabs.children[next]?.focus({preventScroll:true});};
+        mixerTabs.set(key,tab);channelTabs.append(tab);
+      }
+      const active=key===selected;setAttr(tab,'aria-selected',String(active));if(tab.tabIndex!==(active?0:-1))tab.tabIndex=active?0:-1;
+      if(active)setAttr(channelsRoot,'aria-labelledby',tabId);
     });
-    for(const row of rows)row.hidden=row.dataset.channelGroup!==selected;
-    const visibleRows=rows.filter(row=>!row.hidden);
-    if(!visibleRows.length){const empty=doc.createElement('p');empty.className='cm-empty';empty.textContent='Plan the latest reply to see its voices.';channelsRoot.append(empty);}
-    channelCount.textContent=String(visibleRows.length);legend.hidden=selected==='scene' || !visibleRows.length;
+    let visible=0;
+    for(const {row} of mixerRows){const hidden=row.dataset.channelGroup!==selected;if(row.hidden!==hidden)row.hidden=hidden;if(!hidden)visible++;}
+    if(!visible){if(!mixerEmpty){mixerEmpty=doc.createElement('p');mixerEmpty.className='cm-empty';mixerEmpty.textContent='Plan the latest reply to see its voices.';}if(channelsRoot.lastChild!==mixerEmpty)channelsRoot.append(mixerEmpty);}else mixerEmpty?.remove();
+    if(channelCount.textContent!==String(visible))channelCount.textContent=String(visible);legend.hidden=selected==='scene' || !visible;
     paintSpeakerSpeeds();positionMixer();
-    if(focusTabKey)[...channelTabs.children].find(tab=>tab.dataset.channelKey===focusTabKey)?.focus({preventScroll:true});
-    channelsRoot.scrollTop=scrollTop;if(focusLabel)[...channelsRoot.querySelectorAll('[aria-label]')].find(node=>node.getAttribute('aria-label')===focusLabel)?.focus({preventScroll:true});
+    // Rows persist, so focus survives unless a rebuild dropped it.
+    if(focusTabKey && !channelTabs.contains(doc.activeElement))mixerTabs.get(focusTabKey)?.focus({preventScroll:true});
+    if(channelsRoot.scrollTop!==scrollTop)channelsRoot.scrollTop=scrollTop;
+    if(focusLabel && !channelsRoot.contains(doc.activeElement))[...channelsRoot.querySelectorAll('[aria-label]')].find(node=>node.getAttribute('aria-label')===focusLabel)?.focus({preventScroll:true});
   }
   function updateNextControls(){
     const available=Boolean(advancePlayback && skipAudio && activePlayback?.chatId===chatId);
@@ -5897,7 +5978,7 @@ export async function setup(ctx) {
   const persistChange=event=>{if(event.target.hasAttribute('data-choir-persist'))autoSaveEvent(event);};root.addEventListener('change',persistChange);
   const docRoot=root?.ownerDocument || (typeof document!=='undefined'?document:null);
   const viewRoot=docRoot?.defaultView || (typeof window!=='undefined'?window:null);
-  const saveOnLeave=()=>{void flushSettings().catch(()=>{});void persistMixer(false);};
+  const saveOnLeave=()=>{void flushSettings().catch(()=>{});void persistMixer(false);if(activePlayback && currentAudio)savePosition(currentAudio.currentTime || 0);};
   viewRoot?.addEventListener('pagehide',saveOnLeave);
   // A page going away never reads its replies: its requests stop now, so no planner or voice
   // keeps running (and being paid for) for nobody. A page kept for Back keeps them.
@@ -6861,6 +6942,7 @@ export async function setup(ctx) {
     planningSource=null;advancePlayback=null;skipAudio=null;generationPolicyChanged=null;activePlayback=null;currentSpeaker='';currentGroupLevel=null;currentGroupNames=[];mixerPlaybackSegments=null;
     currentAudio?.pause();finishAudio?.();currentAudio=null;finishAudio=null;
     if(objectUrl){URL.revokeObjectURL(objectUrl);objectUrl=null;}
+    clearPreparedAudio();
     audioReady=false;if(keepBed)pauseBeds(false);else if(keepMusic && continuousMusic()){stopBeds('ambience');pauseBeds(false);}else stopBeds();
     setBusy(false);renderMixer();if(show)status('Stopped.');
   }
@@ -7681,8 +7763,22 @@ export async function setup(ctx) {
     })().catch(error=>({gain:1,error})));
     return loudnessMeasurements.get(blob);
   }
+  // Upcoming clips get their player created and loading while the current clip plays, so the next line starts without a gap.
+  const preparedAudio=new Map(),PREPARED_AUDIO_LIMIT=6;let playingBlob=null;
+  function releasePreparedAudio(blob){
+    const entry=preparedAudio.get(blob);if(!entry)return;
+    preparedAudio.delete(blob);entry.audio.removeAttribute?.('src');URL.revokeObjectURL(entry.url);
+  }
+  function clearPreparedAudio(){for(const blob of [...preparedAudio.keys()])releasePreparedAudio(blob);}
+  function prepareAudio(blob){
+    if(!(blob instanceof Blob) || disposed || blob===playingBlob || preparedAudio.has(blob))return;
+    while(preparedAudio.size>=PREPARED_AUDIO_LIMIT)releasePreparedAudio(preparedAudio.keys().next().value);
+    const url=URL.createObjectURL(blob),audio=new Audio(url);audio.preload='auto';
+    preparedAudio.set(blob,{url,audio});
+  }
   function preparePlayback(blob,segment,snapshot){
     if(blob && snapshot.normalizeLoudness && !segment?.unison && !isBed(segment))void prepareLoudness(blob);
+    if(blob && !isBed(segment) && !speakerExcluded(segment?.speaker) && !(segment?.kind==='sfx' && config?.enableSfx===false))prepareAudio(blob);
     return blob;
   }
   function playbackLoudness(blob,signal){
@@ -7695,12 +7791,13 @@ export async function setup(ctx) {
   }
   async function playBlob(blob,signal,speaker='',offset=0,normalize=false,paused=false,track=null) {
     if(signal.aborted)throw abortError();
-    const url=URL.createObjectURL(blob);objectUrl=url;currentAudio=new Audio(url);
+    const prepared=preparedAudio.get(blob);if(prepared)preparedAudio.delete(blob);playingBlob=blob;
+    const url=prepared?.url || URL.createObjectURL(blob);objectUrl=url;currentAudio=prepared?.audio || new Audio(url);
     const audio=currentAudio,position=activePlayback;audioReady=false;currentSpeaker=speaker;
     const item=track?.items?.[track.index];currentGroupNames=item?.unison?item.unison.map(member=>member.speaker):item?.dialogue?item.turns.map(turn=>turn.speaker):[];
     const groupLevels=currentGroupNames.map(name=>mixerVolume(1,name,mixerState.channels));
     currentGroupLevel=item?.unison?1:groupLevels.length?(groupLevels.every(level=>level===groupLevels[0])?groupLevels[0]:item.groupLevel ?? 1):null;
-    renderMixer();applyVolume();
+    renderPlaybackState();applyVolume();
     const AudioContextClass=globalThis.AudioContext || globalThis.webkitAudioContext;
     let mediaSource, gain, stopFollowing, gapHold=null;
     // Speed applies to spoken blocks only. Sound effects, ambience and previews play at normal speed.
@@ -7762,7 +7859,8 @@ export async function setup(ctx) {
       // point; only Stop, pause and errors need the exact position here.
       if(activePlayback===position && position && !ended)savePosition(audio.currentTime || 0);
       endGap();stopFollowing?.();audio.onloadedmetadata=null;audio.ontimeupdate=null;audio.ondurationchange=null;mediaSource?.disconnect();gain?.disconnect();
-      audio.onplay=audio.onpause=null;audio.pause();if(currentAudio===audio){currentAudio=null;currentAudioSpeech=false;currentSpeedSpeaker='';skipAudio=null;currentGain=null;currentNormalize=1;audioReady=false;currentSpeaker='';currentGroupLevel=null;currentGroupNames=[];renderMixer();}syncPlayedAudio();
+      audio.onplay=audio.onpause=null;audio.pause();if(currentAudio===audio){currentAudio=null;currentAudioSpeech=false;currentSpeedSpeaker='';skipAudio=null;currentGain=null;currentNormalize=1;audioReady=false;currentSpeaker='';currentGroupLevel=null;currentGroupNames=[];renderPlaybackState();}syncPlayedAudio();
+      if(playingBlob===blob)playingBlob=null;
       URL.revokeObjectURL(url);if(objectUrl===url)objectUrl=null;
     }
   }

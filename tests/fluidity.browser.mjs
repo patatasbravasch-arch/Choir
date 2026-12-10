@@ -2,8 +2,10 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {getEventListeners} from 'node:events';
 import {JSDOM} from 'jsdom';
-import {IDBFactory} from 'fake-indexeddb';
+import {IDBFactory,IDBKeyRange as FakeIDBKeyRange} from 'fake-indexeddb';
 import {setup} from '../dist/frontend.js';
+// Browsers expose IDBKeyRange globally; fake-indexeddb only exports it.
+globalThis.IDBKeyRange??=FakeIDBKeyRange;
 
 const tick=()=>new Promise(resolve=>setTimeout(resolve,5));
 const until=async predicate=>{
@@ -23,7 +25,7 @@ async function harness({concurrency=1,prefetch=1,normalize=true,ambience=false,h
   const original=Object.fromEntries(['document','Audio','AudioContext','fetch','indexedDB'].map(key=>[key,globalThis[key]]));
   globalThis.document=dom.window.document;globalThis.indexedDB=new IDBFactory();
   const root=document.querySelector('main'),footer=document.querySelector('footer');
-  const requests=[],audios=[],decodes=[],state={active:0,peak:0,aborted:0,holdDecode},store=new Map();
+  const requests=[],audios=[],created=[],decodes=[],state={active:0,peak:0,aborted:0,holdDecode},store=new Map();
   store.set('chat:fluidity',{
     connection:'a',plannerMode:'heuristic',skipMeta:false,enableMixer:true,
     enableSfx:false,enableMusic:false,enableAmbience:ambience,freesoundApiKey:ambience?'fixture-key':'',
@@ -32,12 +34,17 @@ async function harness({concurrency=1,prefetch=1,normalize=true,ambience=false,h
     casts:{'native:a':[]}
   });
   class FakeAudio{
-    constructor(src){this.src=src;this.paused=true;this.duration=1;this.currentTime=0;this.playbackRate=1;audios.push(this);}
+    constructor(src){this.src=src;this.paused=true;this.duration=1;this.currentTime=0;this.playbackRate=1;audios.push(this);created.push(this);}
     play(){this.paused=false;this.started=true;this.onloadedmetadata?.();return Promise.resolve();}
     pause(){this.paused=true;}
     finish(){this.paused=true;this.currentTime=1;this.onended?.();}
     removeAttribute(name){delete this[name];}
     load(){}
+    // Choir loads upcoming clips early (preload 'auto'); list a player only once Choir starts using it, in play order.
+    get preload(){return this.preloadValue;}
+    set preload(value){this.preloadValue=value;const index=audios.indexOf(this);if(value==='auto' && index>=0){audios.splice(index,1);this.held=true;}}
+    get onended(){return this.endedHandler;}
+    set onended(handler){this.endedHandler=handler;if(handler && this.held){this.held=false;audios.push(this);}}
   }
   const samples=Float32Array.from({length:2400},(_,index)=>0.1*Math.sin(index/7));
   class FakeContext{
@@ -95,7 +102,7 @@ async function harness({concurrency=1,prefetch=1,normalize=true,ambience=false,h
   let cleanup;
   try{cleanup=await setup(ctx);}catch(error){Object.assign(globalThis,original);dom.window.close();throw error;}
   const bridge=globalThis.__CHOIR_API__,voices=()=>audios.filter(audio=>!audio.loop);
-  return {bridge,requests,audios,voices,decodes,state,
+  return {bridge,requests,audios,created,voices,decodes,state,
     async close(){bridge.stop();for(const decode of decodes)decode.release();cleanup();await tick();Object.assign(globalThis,original);dom.window.close();}
   };
 }
@@ -157,6 +164,21 @@ test('loudness preparation overlaps current playback and cached replay reuses it
     pending=observe(h.bridge.playParagraph({text}));await until(()=>h.voices()[2]?.started);
     h.voices()[2].finish();await until(()=>h.voices()[3]?.started);h.voices()[3].finish();await pending.promise;
     assert.equal(pending.value?.played,2);assert.equal(h.requests.length,2);assert.equal(h.decodes.length,2,'same cached blobs should not decode again for loudness');
+  }finally{await h.close();await pending?.promise;}
+});
+
+test('the next clip\'s player is created and loading before the current clip ends, then reused',async()=>{
+  const h=await harness();let pending;
+  try{
+    const text='First passage. "Second passage."';
+    pending=observe(h.bridge.playParagraph({text}));await until(()=>h.requests.length===1);
+    h.requests[0].release();await until(()=>h.voices()[0]?.started && h.requests.length===2);
+    h.requests[1].release();await until(()=>h.created.some(audio=>audio.preload==='auto' && !h.audios.includes(audio)));
+    const next=h.created.find(audio=>audio.preload==='auto' && !h.audios.includes(audio));
+    assert.equal(next.started,undefined,'the prepared player waits for its turn');
+    h.voices()[0].finish();await until(()=>h.voices()[1]?.started);
+    assert.equal(h.voices()[1],next,'the prepared player is the one that plays');
+    h.voices()[1].finish();await pending.promise;assert.equal(pending.value?.played,2);
   }finally{await h.close();await pending?.promise;}
 });
 

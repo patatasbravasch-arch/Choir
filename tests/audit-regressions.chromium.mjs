@@ -22,11 +22,11 @@ const mount=async(context,namespace)=>{
  await page.goto(`http://127.0.0.1:${server.address().port}`);await page.waitForFunction(()=>window.ready);
  if(namespace)await page.evaluate(async namespace=>{await window.cleanup();window.fixtureStore.set('audio:namespace',namespace);window.cleanup=await window.mountChoir();},namespace);
  await page.evaluate(()=>{
-  window.recordingRead=()=>new Promise((resolve,reject)=>{const request=indexedDB.open('choir-recordings',2);request.onerror=()=>reject(request.error);request.onsuccess=()=>{
+  window.recordingRead=()=>new Promise((resolve,reject)=>{const request=indexedDB.open('choir-recordings');request.onerror=()=>reject(request.error);request.onsuccess=()=>{
    const db=request.result,transaction=db.transaction('recordings'),cursor=transaction.objectStore('recordings').openCursor();let value;
    cursor.onsuccess=()=>{const row=cursor.result;if(row){value={key:row.key,value:row.value};}};transaction.oncomplete=()=>{db.close();resolve(value);};transaction.onerror=()=>{db.close();reject(transaction.error);};
   };});
-  window.recordingEdit=async edit=>{const row=await window.recordingRead();if(!row)throw Error('No fixture recording');edit(row.value);await new Promise((resolve,reject)=>{const request=indexedDB.open('choir-recordings',2);request.onsuccess=()=>{const db=request.result,transaction=db.transaction('recordings','readwrite');transaction.objectStore('recordings').put(row.value,row.key);transaction.oncomplete=()=>{db.close();resolve();};transaction.onerror=()=>{db.close();reject(transaction.error);};};});};
+  window.recordingEdit=async edit=>{const row=await window.recordingRead();if(!row)throw Error('No fixture recording');edit(row.value);await new Promise((resolve,reject)=>{const request=indexedDB.open('choir-recordings');request.onsuccess=()=>{const db=request.result,transaction=db.transaction('recordings','readwrite');transaction.objectStore('recordings').put(row.value,row.key);transaction.oncomplete=()=>{db.close();resolve();};transaction.onerror=()=>{db.close();reject(transaction.error);};};});};
  });
  await page.getByRole('button',{name:'Open Choir voice mixer',exact:true}).click();return page;
 };
@@ -45,8 +45,8 @@ try{
  {
   const context=await browser.newContext({viewport:{width:1440,height:1000}});
   await context.addInitScript(()=>{const request=indexedDB.open('choir-recordings',1);request.onupgradeneeded=()=>request.result.createObjectStore('recordings');request.onsuccess=()=>{const db=request.result,transaction=db.transaction('recordings','readwrite');transaction.objectStore('recordings').put({createdAt:123,retention:'forever',expiresAt:null,blobs:[new Blob(['legacy-speech'])]},JSON.stringify(['legacy-installation','legacy-chat','legacy-message']));transaction.oncomplete=()=>db.close();};});
-  const page=await mount(context);const migrated=await page.evaluate(()=>new Promise((resolve,reject)=>{const request=indexedDB.open('choir-recordings',2);request.onerror=()=>reject(request.error);request.onsuccess=()=>{const db=request.result,transaction=db.transaction('recordings'),get=transaction.objectStore('recordings').get(JSON.stringify(['legacy-installation','legacy-chat','legacy-message']));get.onsuccess=()=>{resolve({version:db.version,state:db.objectStoreNames.contains('recording-state'),createdAt:get.result.createdAt,bytes:get.result.blobs[0].size});db.close();};};}));
-  assert.deepEqual(migrated,{version:2,state:true,createdAt:123,bytes:13});console.log('PASS: the database upgrade preserves existing recording metadata and speech bytes.');await context.close();
+  const page=await mount(context);const migrated=await page.evaluate(()=>new Promise((resolve,reject)=>{const request=indexedDB.open('choir-recordings');request.onerror=()=>reject(request.error);request.onsuccess=()=>{const db=request.result,transaction=db.transaction('recordings'),get=transaction.objectStore('recordings').get(JSON.stringify(['legacy-installation','legacy-chat','legacy-message']));get.onsuccess=()=>{resolve({version:db.version,state:db.objectStoreNames.contains('recording-state'),createdAt:get.result.createdAt,bytes:get.result.blobs[0].size});db.close();};};}));
+  assert.deepEqual(migrated,{version:3,state:true,createdAt:123,bytes:13});console.log('PASS: the database upgrade preserves existing recording metadata and speech bytes.');await context.close();
  }
  {
   const context=await browser.newContext({acceptDownloads:true,viewport:{width:1440,height:1000}}),page=await mount(context);
