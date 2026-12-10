@@ -16,7 +16,7 @@ const server=createServer(async(request,response)=>{
 });
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));let browser;
 const mix=page=>page.evaluate(()=>new Promise((resolve,reject)=>{
- const request=indexedDB.open('choir-recordings',2);request.onerror=()=>reject(request.error);
+ const request=indexedDB.open('choir-recordings');request.onerror=()=>reject(request.error);
  request.onsuccess=()=>{const db=request.result,tx=db.transaction('recordings'),cursor=tx.objectStore('recordings').openCursor();let value;
   cursor.onsuccess=()=>{const row=cursor.result;if(row)value=row.value;};
   tx.oncomplete=()=>{db.close();resolve({complete:value?.playedAudio?.complete,bytes:value?.playedAudio?.blob?.size,duration:value?.playedAudio?.duration,clips:value?.blobs?.filter(Boolean).length,total:value?.segments?.length});};tx.onerror=()=>{db.close();reject(tx.error);};

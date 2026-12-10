@@ -253,7 +253,7 @@ test('Reload after a failed chat read loads the chat again instead of saving an 
 });
 
 async function databaseWrite(h,operation){
-  const db=await new Promise((resolve,reject)=>{const request=globalThis.indexedDB.open('choir-recordings',2);request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+  const db=await new Promise((resolve,reject)=>{const request=globalThis.indexedDB.open('choir-recordings');request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
   try{
     const key=JSON.stringify([h.store.get('audio:namespace'),'chat-a',h.message.id]);
     await new Promise((resolve,reject)=>{const tx=db.transaction(['recordings','recording-state'],'readwrite');operation(tx.objectStore('recordings'),tx.objectStore('recording-state'),key);tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);});

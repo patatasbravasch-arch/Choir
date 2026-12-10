@@ -2,11 +2,13 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {JSDOM} from 'jsdom';
-import {IDBFactory,IDBObjectStore} from 'fake-indexeddb';
+import {IDBFactory,IDBObjectStore,IDBKeyRange as FakeIDBKeyRange} from 'fake-indexeddb';
 import {setup} from '../dist/frontend.js';
 import {validatePlan,speechSourceUnits,transcriptFromMessage,stripAudioTags} from '../src/core.js';
 import {speechPanel} from './fixtures/speech-panel.mjs';
 import {phoneWidget} from './fixtures/phone-widget.mjs';
+// Browsers expose IDBKeyRange globally; fake-indexeddb only exports it.
+globalThis.IDBKeyRange??=FakeIDBKeyRange;
 
 test('the default accent reaches narrator and NPC requests, preserves a character accent and reuses cached speech',async()=>{
  const h=await harness();try{
@@ -328,7 +330,7 @@ test('queued preference edits can revert a value while the previous save is pend
 const tick=()=>new Promise(resolve=>setTimeout(resolve,10));
 const until=async(predicate)=>{for(let i=0;i<250;i++){if(predicate())return;await tick();}throw Error('Timed out waiting for regression state');};
 let failIdbOpen=0;
-const openRecordings=()=>new Promise((resolve,reject)=>{const request=globalThis.indexedDB.open('choir-recordings',2);request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+const openRecordings=()=>new Promise((resolve,reject)=>{const request=globalThis.indexedDB.open('choir-recordings');request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
 async function recordings(){
   const database=await openRecordings();
   const rows=await new Promise((resolve,reject)=>{
@@ -585,7 +587,7 @@ test('name pronunciation applies in companion narration and dialogue and updates
 test('name pronunciation updates legacy Replay without seeding stale audio under new cache keys or calling a planner',async()=>{
   const h=await harness();try{
     await elizaFixture(h);await h.plan();await h.play();assert.equal(h.synthesis.length,4);
-    const db=await new Promise((resolve,reject)=>{const request=indexedDB.open('choir-recordings',2);request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+    const db=await new Promise((resolve,reject)=>{const request=indexedDB.open('choir-recordings');request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
     await new Promise((resolve,reject)=>{const transaction=db.transaction('recordings','readwrite'),cursor=transaction.objectStore('recordings').openCursor();cursor.onsuccess=()=>{const row=cursor.result;if(row){const value=row.value;delete value.speechTexts;delete value.passages;row.update(value);row.continue();}};transaction.oncomplete=resolve;transaction.onerror=()=>reject(transaction.error);});db.close();
     await editNamePronunciation(h,'Eh-Lee-Zah');
     [...h.$('messages').querySelectorAll('button')].find(button=>button.textContent==='Replay').click();await until(()=>h.$('status').textContent.includes('Name pronunciation updated'));
@@ -1154,7 +1156,7 @@ test('phone widget filtering invalidates an older saved plan and recording befor
   // Simulate a plan saved by a version that unwrapped the original widget.
   for(const [key,saved] of h.store)if(key.startsWith('plan:'))saved.content=h.message.content;
   await new Promise((resolve,reject)=>{
-    const open=indexedDB.open('choir-recordings',2);open.onerror=()=>reject(open.error);
+    const open=indexedDB.open('choir-recordings');open.onerror=()=>reject(open.error);
     open.onsuccess=()=>{
       const db=open.result,transaction=db.transaction('recordings','readwrite'),request=transaction.objectStore('recordings').openCursor();
       request.onsuccess=()=>{const cursor=request.result;if(cursor){cursor.update({...cursor.value,content:h.message.content});cursor.continue();}};
@@ -4134,7 +4136,7 @@ test('Replay rebuilds legacy SFX cuts from saved attribution and retains the eff
  const h=await harness();try{
   await configureFoley(h);h.message.content=sfxSentence;h.state.soundCues={cues:[{segment:0,trigger:'set the plate',query:'plate clink'}],ambience:[],music:[]};
   await h.plan();await h.play();const generated=h.synthesis.length,planned=h.requests.filter(request=>request.action==='plan' || request.action==='sfx').length;
-  const database=await new Promise((resolve,reject)=>{const request=indexedDB.open('choir-recordings',2);request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+  const database=await new Promise((resolve,reject)=>{const request=indexedDB.open('choir-recordings');request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
   await new Promise((resolve,reject)=>{
    const transaction=database.transaction('recordings','readwrite'),request=transaction.objectStore('recordings').openCursor();
    request.onsuccess=()=>{const cursor=request.result;if(!cursor)return;const saved=cursor.value,cut=sfxSentence.indexOf('set the plate');
@@ -5129,5 +5131,27 @@ test('Check each new preset automatically: off by default; on, an offer adds the
   release();
   await until(()=>h.requests.some(request=>request.action==='plan'));
   assert.match(h.$('ignoredTags').value,/side_note$/);assert.match(h.$('skipRuleStatus').textContent,/Added 1 skip rule from the new preset: side_note\./);
+ }finally{await h.close();}
+});
+
+test('cleanup finds expired audio through the expiry index, leaves kept and foreign audio, and takes no write lock when nothing expired',async()=>{
+ const h=await harness();try{
+  await h.plan();await h.play();
+  const [kept]=(await recordings()).map(row=>row.key);assert.ok(kept);
+  const db=await openRecordings();
+  assert.ok(db.transaction('recordings').objectStore('recordings').indexNames.contains('expiresAt'));
+  const stale=JSON.stringify([...JSON.parse(kept).slice(0,2),'old-message']),foreign=JSON.stringify(['other-namespace','chat-a','old-message']);
+  await new Promise((resolve,reject)=>{const transaction=db.transaction('recordings','readwrite'),store=transaction.objectStore('recordings');
+   store.put({createdAt:1,expiresAt:2,retention:'1'},stale);store.put({createdAt:1,expiresAt:2,retention:'1'},foreign);transaction.oncomplete=resolve;transaction.onerror=()=>reject(transaction.error);});
+  db.close();
+  await h.reload();
+  let keys=[];
+  for(let i=0;i<100;i++){keys=(await recordings()).map(row=>row.key).sort();if(keys.length===2)break;await tick();}
+  assert.deepEqual(keys,[kept,foreign].sort());
+  // With nothing expired, a cleanup only reads the index.
+  const {IDBDatabase}=await import('fake-indexeddb'),open=IDBDatabase.prototype.transaction,modes=[];
+  IDBDatabase.prototype.transaction=function(names,mode){modes.push(mode || 'readonly');return open.call(this,names,mode);};
+  try{await h.reload();for(let i=0;i<20;i++)await tick();}finally{IDBDatabase.prototype.transaction=open;}
+  assert.ok(modes.length>0);assert.ok(!modes.includes('readwrite'),`write transactions on an idle load: ${modes.join(',')}`);
  }finally{await h.close();}
 });
