@@ -1246,6 +1246,46 @@ export function speechProviderFamily(provider='',model='') {
   return name;
 }
 
+// Gemini models that take a two-voice request (speech_config.multi_speaker_voice_config with
+// per-turn speech_metadata). Google allows at most two prebuilt voices per request.
+export const GEMINI_DIALOGUE_MODEL=/^(?:models\/)?gemini-3\.8-flash(?:-lite)?-tts$/;
+export const GEMINI_DIALOGUE_SPEAKERS=2;
+export const geminiDialogueModel=model=>GEMINI_DIALOGUE_MODEL.test(String(model || '').trim());
+// The generateContent body for a grouped Gemini clip, sent straight to Google with the user's own
+// key when the Lumiverse relay only speaks with one voice. Same shape as the relay patch in patches/.
+export function geminiDialogueBody(turns,{model='',temperature,languageCode=''}={}) {
+  if(!geminiDialogueModel(model))throw new Error(`Two-voice Gemini calls need Gemini 3.8 Flash TTS or Flash-Lite TTS, not ${model || 'no model'}.`);
+  if(!Array.isArray(turns) || !turns.length || turns.length>200)throw new Error('A two-voice Gemini call needs 1 to 200 turns.');
+  const voices=new Map();
+  for(const turn of turns){
+    if(!turn || typeof turn.speaker!=='string' || !turn.speaker.trim() || typeof turn.text!=='string' || !turn.text.trim() || turn.style!=null && typeof turn.style!=='string')throw new Error('Each turn needs a speaker and text.');
+    if(!GEMINI_VOICES.some(voice=>voice.id===turn.voice))throw new Error(`${turn.voice || 'This voice'} is not a prebuilt Gemini voice, so it cannot share a call.`);
+    if(voices.has(turn.speaker) && voices.get(turn.speaker)!==turn.voice)throw new Error(`${turn.speaker} has two voices in one call.`);
+    voices.set(turn.speaker,turn.voice);
+  }
+  if(voices.size>GEMINI_DIALOGUE_SPEAKERS)throw new Error('Gemini combines at most two voices per call.');
+  if(turns.reduce((total,turn)=>total+new TextEncoder().encode(turn.text+(turn.style || '')).length,0)>6000)throw new Error('This clip is too long for one Gemini call (6000 bytes).');
+  const names=[...voices.keys()],alias=speaker=>`Speaker${names.indexOf(speaker)}`;
+  const speech={};
+  if(voices.size>1)speech.multi_speaker_voice_config={speaker_voice_configs:names.map(name=>({speaker:alias(name),voice_config:{prebuilt_voice_config:{voice_name:voices.get(name)}}}))};
+  else speech.voice_config={prebuilt_voice_config:{voice_name:voices.get(names[0])}};
+  if(typeof languageCode==='string' && languageCode.trim())speech.language_code=languageCode.trim();
+  const generationConfig={responseModalities:['AUDIO'],speech_config:speech};
+  if(typeof temperature==='number' && Number.isFinite(temperature))generationConfig.temperature=temperature;
+  return {contents:[{role:'user',parts:turns.map(turn=>{
+    const metadata={...(voices.size>1?{speaker:alias(turn.speaker)}:{}),...(turn.style?{style:turn.style}:{})};
+    return {text:turn.text,...(Object.keys(metadata).length?{speech_metadata:metadata}:{})};
+  })}],generationConfig};
+}
+// Gemini answers with raw 16-bit mono PCM (audio/L16;rate=24000); browsers need a WAV header.
+export function pcmWav(pcm,sampleRate=24000) {
+  const bytes=pcm instanceof Uint8Array?pcm:new Uint8Array(pcm),data=new Uint8Array(44+bytes.length),view=new DataView(data.buffer);
+  for(const [offset,text] of [[0,'RIFF'],[8,'WAVE'],[12,'fmt '],[36,'data']])[...text].forEach((char,index)=>view.setUint8(offset+index,char.charCodeAt(0)));
+  view.setUint32(4,36+bytes.length,true);view.setUint32(16,16,true);view.setUint16(20,1,true);view.setUint16(22,1,true);
+  view.setUint32(24,sampleRate,true);view.setUint32(28,sampleRate*2,true);view.setUint16(32,2,true);view.setUint16(34,16,true);view.setUint32(40,bytes.length,true);
+  data.set(bytes,44);return data;
+}
+
 export function speechRequestLimits(provider = '', model = '') {
   const name=speechProviderFamily(provider,model);
   if(name.includes('openai'))return {maxChars:4096};
