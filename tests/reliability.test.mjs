@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {attributionPlan,restoreAttribution,validatePlan,validateCastConfig,passageKey,mixerVolume,loudnessGain,castExport,castImport,fastClassifyPlan} from '../src/core.js';
+import {attributionPlan,restoreAttribution,validatePlan,validateCastConfig,passageKey,mixerVolume,loudnessGain,LIMITED_SPEECH_PEAK,softClipCurve,castExport,castImport,fastClassifyPlan} from '../src/core.js';
 const config={defaultRoute:'native:a',useStyle:true,voices:[{id:'n',route:'native:a'},{id:'m',route:'native:a'},{id:'new',route:'native:b'}],fixed:[{speaker:'Narrator',voice:'n',style:'Calm'},{speaker:'Mira',voice:'m',style:'Bright',aliases:['Captain']}],npcs:[]};
 
 test('attribution survives voice, route and base style changes without repeating delivery styles',()=>{
@@ -75,6 +75,44 @@ test('mixed-provider loudness matching raises quiet audio, lowers loud audio and
   assert.equal(loudnessGain([new Float32Array(32)]),1);
 });
 
+test('very quiet Fish and loud provider clips reach the same target beyond the former gain bounds',()=>{
+ for(const rms of [.01,.03,.24,.8]){const samples=new Float32Array(24000).fill(rms);assert.ok(Math.abs(rms*loudnessGain([samples])-.12)<.00001);}
+ const tiny=new Float32Array(24000).fill(.0002);assert.ok(loudnessGain([tiny])<=16);
+ const peaked=new Float32Array(24000).fill(.01);peaked[500]=1;assert.ok(loudnessGain([peaked])*peaked[500]<=.95);
+});
+
+test('cached attribution never turns an unassigned automatic voice into the first catalogue voice',()=>{
+ const transcript='It rained. "Hello."',raw={segments:[{speaker:'Narrator',text:'It rained.'},{speaker:'Mira',text:'"Hello."'}]};
+ const original=validatePlan(raw,transcript,config),saved=attributionPlan(original,config),changed=structuredClone(config);
+ changed.fixed[1].voice='';
+ assert.throws(()=>restoreAttribution(saved,transcript,changed),/real automatic voice choice/);
+});
+
+test('loudness matching ignores provider edge padding without changing audio or internal pauses',()=>{
+  for(const sampleRate of [16000,24000,44100,48000]){
+    const speech=Float32Array.from({length:sampleRate},(_,i)=>0.08*Math.sin(2*Math.PI*220*i/sampleRate));
+    const padded=new Float32Array(sampleRate*4);padded.set(speech,sampleRate);
+    const original=padded.slice(),gain=loudnessGain([speech],undefined,sampleRate);
+    assert.ok(Math.abs(loudnessGain([padded],undefined,sampleRate)-gain)<0.00001);
+    assert.deepEqual(padded,original);
+    // Non-frame-aligned padding may leave less than one frame at each edge.
+    const shifted=new Float32Array(sampleRate*4);shifted.set(speech,Math.round(sampleRate*0.037));
+    assert.ok(Math.abs(20*Math.log10(loudnessGain([shifted],undefined,sampleRate)/gain))<0.1);
+    const paused=new Float32Array(sampleRate*2);paused.set(speech.subarray(0,sampleRate/2));paused.set(speech.subarray(sampleRate/2),sampleRate*1.5);
+    assert.ok(Math.abs(loudnessGain([paused],undefined,sampleRate)-gain*Math.SQRT2)<0.00001);
+  }
+});
+
+test('loudness edge detection measures both channels, tolerates quiet padding and retains peak headroom',()=>{
+  const sampleRate=24000,speech=new Float32Array(sampleRate).fill(0.06),quiet=new Float32Array(sampleRate).fill(0.00002);
+  const left=new Float32Array(sampleRate*4).fill(0.00002),right=left.slice();right.set(speech,sampleRate);
+  assert.ok(Math.abs(loudnessGain([left,right])-loudnessGain([quiet,speech]))<0.00001);
+  const peaked=right.slice();peaked[0]=0.9;
+  assert.ok(loudnessGain([left,peaked])*peaked[0]<=0.95);
+  assert.equal(loudnessGain([new Float32Array(sampleRate).fill(0.00001)]),1);
+  assert.equal(loudnessGain([]),1);
+});
+
 test('versioned cast exchange round-trips preferences and strips credentials and unknown fields',()=>{
   const c={fixed:[...config.fixed.map(actor=>({...actor,accent:'Irish',pronunciation:'mee-rah',excluded:true}))],casts:{'native:a':[]},jevApiKey:'secret',apiKey:'secret'};
   const exported=castExport({...c,fixed:c.fixed.map(actor=>({...actor,apiKey:'secret'}))});assert.ok(!JSON.stringify(exported).includes('secret'));
@@ -92,4 +130,19 @@ test('cast exchange preserves connection mode and per-provider single voices whi
  assert.throws(()=>castImport({...exported,connectionMode:'unknown'}),/connection mode/);
  assert.throws(()=>castImport({...exported,singleVoices:{'https://evil.test':{Narrator:'n'}}}),/voice choices/);
  assert.throws(()=>castImport({...exported,singleVoices:{'native:a':{Narrator:{secret:'private-key'}}}}),/voice choice/);
+});
+
+test('with the speech limiter, a quiet voice with brief peaks reaches the target instead of stopping at the peak cap',()=>{
+  // The narrator clip measured in Lumiverse: RMS about 0.052 with a 0.58 peak.
+  const samples=new Float32Array(24000);for(let i=0;i<samples.length;i++)samples[i]=Math.sin(i/7)*0.0735;samples[1000]=0.58;
+  const capped=loudnessGain([samples]),limited=loudnessGain([samples],undefined,24000,LIMITED_SPEECH_PEAK);
+  assert.ok(Math.abs(capped*0.58-0.95)<0.001);
+  assert.ok(limited>capped);assert.ok(limited*0.58<=LIMITED_SPEECH_PEAK);
+});
+
+test('the speech soft clipper leaves normal speech unchanged and rounds peaks below full scale',()=>{
+  const curve=softClipCurve(2,4097),at=x=>curve[Math.round((x/2+1)/2*4096)];
+  for(const x of [0,0.25,-0.5,0.8])assert.ok(Math.abs(at(x)-x)<0.002);
+  for(const x of [1,1.4,2,-2])assert.ok(Math.abs(at(x))<1 && Math.abs(at(x))>0.8);
+  assert.ok(at(1.4)>at(1));
 });
