@@ -883,6 +883,40 @@ export async function setup(ctx) {
       {speaker:'Character',voice:'',style:''} ]});
   const withoutSecrets=c=>({...c,jevApiKey:''});
   const planKey=async(chat,message)=>`plan:${await sha256Hex(JSON.stringify([chat,message]))}`;
+  // Saved plans are files in the backend's user storage, read when a message needs one. They used
+  // to be one settings row per planned message, and Lumiverse loads every row at start-up; a row
+  // still there moves to a file the first time it is read. An older backend, or a host without
+  // user storage, keeps using settings: the backend's ping says whether it keeps plan files.
+  const PLAN_RPC_MS=8000,PLAN_CACHE_KEPT=200,PLAN_CACHE_MS=60000,planCache=new Map();let planFiles=null,planEdits=0;
+  // A backend that does not answer yet is asked again after a while; settings serve meanwhile.
+  const planFilesOn=()=>planFiles ??= rpc('ping',{},undefined,3000).then(reply=>reply?.planFiles===true,()=>{setTimeout(()=>{planFiles=null;},30000).unref?.();return false;});
+  // A short-lived copy spares the footers' repeated lookups; another tab's new plan shows within a minute.
+  const rememberPlan=(key,value)=>{planCache.delete(key);if(value==null)return;planCache.set(key,{value,at:Date.now()});if(planCache.size>PLAN_CACHE_KEPT)planCache.delete(planCache.keys().next().value);};
+  const planFilesMissing=error=>{if(/Unknown Choir action|Saved plan storage is unavailable/.test(String(error?.message || error)))planFiles=Promise.resolve(false);};
+  const dropPlanRow=key=>{if(typeof ctx.settings.remove==='function')void Promise.resolve().then(()=>ctx.settings.remove(key)).catch(()=>{});};
+  async function readSavedPlan(chat,message){
+    const key=await planKey(chat,message),edits=planEdits,files=await planFilesOn();
+    const cached=files && planCache.get(key);if(cached && Date.now()-cached.at<PLAN_CACHE_MS)return cached.value;
+    let value=null,filed=false;
+    if(files){try{value=(await rpc('planGet',{key},undefined,PLAN_RPC_MS))?.value ?? null;filed=true;}catch(error){planFilesMissing(error);}}
+    if(value==null){
+      value=await ctx.settings.get(key) ?? null;
+      if(value!=null && filed && planEdits===edits)void rpc('planSet',{key,value},undefined,PLAN_RPC_MS).then(()=>dropPlanRow(key),planFilesMissing);
+    }
+    if(filed && planEdits===edits)rememberPlan(key,value);
+    return value;
+  }
+  async function writeSavedPlan(chat,message,value){
+    const key=await planKey(chat,message),edit=++planEdits;planCache.delete(key);
+    // A failed file write is reported rather than saved to settings: an older file would hide that row.
+    if(await planFilesOn()){try{await rpc('planSet',{key,value},undefined,PLAN_RPC_MS);if(planEdits===edit)rememberPlan(key,value);dropPlanRow(key);return;}catch(error){planFilesMissing(error);if(await planFilesOn())throw error;}}
+    await ctx.settings.set(key,value);
+  }
+  async function removeSavedPlan(chat,message){
+    const key=await planKey(chat,message);planEdits++;rememberPlan(key,null);
+    if(await planFilesOn())await rpc('planRemove',{key},undefined,PLAN_RPC_MS).catch(planFilesMissing);
+    dropPlanRow(key);
+  }
   let readAlongStop=null,followContainer=null,followPaused=false,followGroup=null,followRange=null,followWord=false;
   const followResume=document.createElement('button');followResume.type='button';followResume.className='choir-follow-resume';followResume.hidden=true;
   document.body.append(followResume);unsubs.push(()=>followResume.remove());
@@ -1545,7 +1579,7 @@ export async function setup(ctx) {
       const visible=available && (!control.messageId || control.messageId===activePlayback.messageId);control.root.hidden=!visible;control.slider.disabled=!visible || duration<=0;
       control.slider.max=String(duration);control.slider.value=String(Math.min(seconds,duration));setText(control.time,`${clock(seconds)} / ${clock(duration)}`);
       control.slider.style.setProperty('--choir-level',`${duration?Math.min(seconds/duration,1)*100:0}%`);
-      const part=(activePlayback?.chunk ?? 0)+1;control.slider.title=`${currentSpeaker || 'Current block'}${part>1?` · part ${part}`:''}`;control.slider.setAttribute('aria-valuetext',`${clock(seconds)} of ${clock(duration)}${part>1?`, part ${part}`:''}`);
+      const part=(activePlayback?.chunk ?? 0)+1;const title=`${currentSpeaker || 'Current block'}${part>1?` · part ${part}`:''}`,spoken=`${clock(seconds)} of ${clock(duration)}${part>1?`, part ${part}`:''}`;if(control.slider.title!==title)control.slider.title=title;if(control.slider.getAttribute('aria-valuetext')!==spoken)control.slider.setAttribute('aria-valuetext',spoken);
     }
   }
   $('showMixer').onclick=()=>{const close=Boolean(config?.enableMixer) && !mixerState.collapsed;config.enableMixer=true;if($('enableMixer'))$('enableMixer').checked=true;mixerState.enabled=true;mixerState.collapsed=close;positionMixer();persistMixer();scheduleSettingsSave();};
@@ -2007,12 +2041,12 @@ export async function setup(ctx) {
     const chatBaseline=chatBaselines.get(targetChat);
     const localPreferences=preferenceSnapshot(snapshot),baseline=preferenceBaseline;
     const write=()=>withSettingsLock(async()=>{
-      let preferences,retentionChanged=false;
+      let preferences,retentionChanged=false,latestGlobal=null;
       const latestChat=await ctx.settings.get(settingsKey(targetChat));
       const merged=reconcileCastDuplicates(latestChat?mergeSettingsChanges(chatSettingsSnapshot({...defaults(),...latestChat}),chatBaseline,snapshot):snapshot);
       replaceBaseline(snapshot,merged);
       if(inherit){
-        const latest=await ctx.settings.get(GLOBAL_SETTINGS_KEY);
+        const latest=await ctx.settings.get(GLOBAL_SETTINGS_KEY);latestGlobal=latest;
         // A stale tab must not overwrite preferences it never edited, including
         // a Freesound key saved elsewhere. Compare inside the serialized queue
         // so a later edit can also undo an earlier, still-pending save.
@@ -2021,8 +2055,11 @@ export async function setup(ctx) {
         preferences={...localPreferences,...preferenceSnapshot(latest),...changes};
         Object.assign(snapshot,preferences);
       }
-      await ctx.settings.set(settingsKey(targetChat),snapshot);
-      if(inherit){await ctx.settings.set(GLOBAL_SETTINGS_KEY,preferences);
+      // Opening a chat often re-saves settings that did not change; each write makes Lumiverse
+      // re-read its settings, so skip a write whose value is already stored.
+      const unchanged=(stored,value)=>stored!=null && JSON.stringify(stored)===JSON.stringify(value);
+      if(!unchanged(latestChat,snapshot))await ctx.settings.set(settingsKey(targetChat),snapshot);
+      if(inherit){if(!unchanged(latestGlobal,preferences))await ctx.settings.set(GLOBAL_SETTINGS_KEY,preferences);
         Object.assign(baseline,localPreferences);
         // Only a deliberate retention edit changes existing audio. A default
         // inherited from another tab applies to new recordings only.
@@ -3218,11 +3255,11 @@ export async function setup(ctx) {
     const saved={...source,attribution:attributionPlan(currentPlan,cast),warning:currentPlan.warning || ''};
     if(source===planSource && currentPlan===plan)planAttribution=saved.attribution;
     await ctx.settings.set(`activeplan:${source.chatId}`,source.messageId);
-    await ctx.settings.set(await planKey(source.chatId,source.messageId),saved);
+    await writeSavedPlan(source.chatId,source.messageId,saved);
   }
   async function restoreSavedPlan(messageId,renderRows=true){
     const targetChat=chatId,version=loadVersion,token=revision;
-    const saved=await ctx.settings.get(await planKey(targetChat,messageId));
+    const saved=await readSavedPlan(targetChat,messageId);
     if(disposed || targetChat!==chatId || version!==loadVersion || token!==revision)return false;
     if(pendingCardAnalysis() && !noteCoversKnownCast(ctx.messages.getContent(messageId)) || !saved || mergedCardRecording(saved) || !sameSpeech(saved.content,ctx.messages.getContent(messageId)) || !await recordingMatchesTranscript(saved,saved.content))return false;
     if(disposed || targetChat!==chatId || version!==loadVersion || token!==revision)return false;
@@ -3247,7 +3284,7 @@ export async function setup(ctx) {
     $('latestNotice').hidden=!current;
     if(current || !latest || !targetChat)return;
     void (async()=>{
-      const saved=await ctx.settings.get(await planKey(targetChat,latest.id));
+      const saved=await readSavedPlan(targetChat,latest.id);
       const matches=saved && sameSpeech(saved.content,content) && saved.attribution?.segments?.length && await recordingMatchesTranscript(saved,content);
       if(!disposed && version===latestNoticeVersion && targetChat===chatId && sameSpeech(ctx.messages.getContent(latest.id),content))$('latestNotice').hidden=!matches;
     })().catch(()=>{});
@@ -3784,12 +3821,15 @@ export async function setup(ctx) {
       return turns.map((turn,t)=>({text:turn.text,item:i,offset:(offset+=turn.text.length+1)-turn.text.length-1,group:turns.length>1?`${i}:${t}`:item.passageIndex ?? `${i}`}));
     });
     const own=pieces.filter(piece=>piece.item===index),text=items[index].text;
-    let element=null,mapped=null,shown='',request;
+    let element=null,mapped=null,shown='',request,timer;
     const observer=new MutationObserver(()=>{mapped=null;});
+    // Every frame while words are being spoken and shown; a few times a second once paused, or
+    // with read-along and following off, so turning them on or seeking still shows promptly.
+    const schedule=active=>{request=active?globalThis.requestAnimationFrame(tick):null;timer=active?null:setTimeout(tick,250);};
     const tick=()=>{
-      request=globalThis.requestAnimationFrame(tick);
-      if(followPaused)placeFollowResume();
       const mode=config?.readAlong,draw=mode==='passage' || mode==='word',word=mode==='word';
+      schedule(!(audio.paused && audio.currentTime>0) && (draw || Boolean(config?.followNarration)));
+      if(followPaused)placeFollowResume();
       if(!draw && !config?.followNarration){if(shown)highlights.delete('choir-speaking');shown='';return;}
       // Streaming and virtualized remounts replace the rendered text, so map again after any change.
       if(!element?.isConnected){mapped=null;observer.disconnect();element=ctx.dom.findMessageElement(messageId);if(element)observer.observe(element,{childList:true,subtree:true,characterData:true});}
@@ -3830,7 +3870,7 @@ export async function setup(ctx) {
       followGroup=current.group;
     };
     readAlongStop?.();
-    readAlongStop=()=>{globalThis.cancelAnimationFrame(request);observer.disconnect();};
+    readAlongStop=()=>{if(request!=null)globalThis.cancelAnimationFrame(request);clearTimeout(timer);observer.disconnect();};
     request=globalThis.requestAnimationFrame(tick);
     return readAlongStop;
   }
@@ -3957,6 +3997,9 @@ export async function setup(ctx) {
     // A playback's first clip has no such save, so it still marks its start at once.
     let lastSaved=positionMark===positionMarkOf(activePlayback)?Date.now():0;
     audio.ontimeupdate=()=>{updateSeekControls();if(activePlayback && Date.now()-lastSaved>POSITION_SAVE_MS){lastSaved=Date.now();savePosition(audio.currentTime);}};
+    // timeupdate fires about four times a second; a shown seek bar also follows every frame while playing.
+    let seekFrame=null;const followSeek=()=>{seekFrame=null;if(disposed || currentAudio!==audio || audio.paused || audio.ended || ![...seekControls].some(control=>!control.root.hidden && control.root.isConnected))return;updateSeekControls();seekFrame=globalThis.requestAnimationFrame?.(followSeek) ?? null;};
+    audio.addEventListener?.('playing',()=>{if(seekFrame==null && globalThis.requestAnimationFrame)seekFrame=globalThis.requestAnimationFrame(followSeek);});
     audio.ondurationchange=updateSeekControls;
       if(signal.aborted)throw abortError();
       await new Promise((resolve,reject)=>{
@@ -4822,7 +4865,7 @@ export async function setup(ctx) {
     let source,segments,cachedAttribution;
     if(planSource?.chatId===targetChat && planSource.messageId===entry.messageId && sameSpeech(planSource.content,content)){source=planSource;segments=plan.segments;}
     else {
-      const saved=await ctx.settings.get(await planKey(targetChat,entry.messageId)).catch(()=>null);
+      const saved=await readSavedPlan(targetChat,entry.messageId).catch(()=>null);
       if(saved && sameSpeech(saved.content,content) && await recordingMatchesTranscript(saved,content)){
         source=saved;cachedAttribution=saved.attribution;segments=cachedAttribution?.segments;
       }
@@ -5398,8 +5441,8 @@ export async function setup(ctx) {
       }
       // A deleted message's saved plan is no longer reachable; Lumiverse loads every stored row at
       // start-up, so leaving it would grow that load with every deleted reply.
-      if(event==='MESSAGE_DELETED' && id && chatId && typeof ctx.settings.remove==='function'){
-        const targetChat=chatId;void planKey(targetChat,id).then(key=>ctx.settings.remove(key)).catch(()=>{});
+      if(event==='MESSAGE_DELETED' && id && chatId){
+        const targetChat=chatId;void removeSavedPlan(targetChat,id).catch(()=>{});
       }
       // Its audio too: a recording can hold a whole played mix, and nothing can reach it once the
       // message is gone, so it would fill a phone's storage until retention expired it, or never.

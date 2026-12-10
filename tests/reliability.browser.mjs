@@ -448,6 +448,8 @@ async function harness(mixerPreferences,mobile=false){
     onBackendMessage:fn=>{backend=fn;return()=>backend=null;},sendToBackend:request=>{
       // The chat's Plan inside the reply setting is reported on every load; it is kept apart so
       // request counts stay about planning, synthesis and sounds.
+      // The readiness check is answered at once and not counted, like the inject context report.
+      if(request.action==='ping'){setTimeout(()=>backend?.({namespace:'choir',id:request.id,result:state.planFiles?{ready:true,planFiles:true}:{ready:true}}),0);return;}
       if(request.action==='injectContext'){injectContexts.push(structuredClone(request));setTimeout(()=>backend?.({namespace:'choir',id:request.id,result:{interceptor:true,macro:true}}),0);return;}
       requests.push(structuredClone(request));if(request.action==='cancel'){previewControllers.get(request.id)?.abort();return;}
       if(request.action==='freesoundPreview'){
@@ -460,7 +462,9 @@ async function harness(mixerPreferences,mobile=false){
         if(request.action==='plan' && state.held || request.action==='freesound' && state.holdFoley || request.action==='sfx' && state.holdSfx){heldPlans.push(request);return;}
         if(request.action==='plan' && state.failPlanAt===requests.filter(r=>r.action==='plan').length){backend({namespace:'choir',id:request.id,error:'Planner quota exhausted'});return;}
         let result;
-        if(request.action==='ping')result={ready:true};
+        if(state.planFiles && request.action==='planGet')result={value:structuredClone(state.planFiles.get(request.input.key) ?? null)};
+        else if(state.planFiles && request.action==='planSet'){state.planFiles.set(request.input.key,structuredClone(request.input.value));result={saved:true};}
+        else if(state.planFiles && request.action==='planRemove'){state.planFiles.delete(request.input.key);result={removed:true};}
         else if(request.action==='freesound'){
           if(state.foleyError){backend({namespace:'choir',id:request.id,error:state.foleyError});return;}
           const {query,filter}=request.input,bed=/^duration:\[10 TO /.test(filter);
@@ -891,6 +895,22 @@ test('skipping to the next paragraph while its speech is being prepared keeps th
     h.state.releaseSynthesis();await second;await first;
     assert.equal(h.synthesis.filter(input=>/Dawn broke/.test(input.text)).length,1);
   }finally{h.state.blockAudio=false;h.state.releaseSynthesis?.();await h.close();}
+});
+
+test('a save that changes nothing does not rewrite stored settings',async()=>{
+ const h=await harness();try{
+  h.$('chunk').value='700';h.$('chunk').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));
+  await until(()=>h.$('saveState').textContent==='Saved automatically' && h.store.get('chat:chat-a').chunk===700);
+  const writes=[];const set=h.ctx.settings.set;h.ctx.settings.set=(key,value)=>{writes.push(key);return set(key,value);};
+  // Change a field and put it back: the second autosave has the same values as storage.
+  h.$('chunk').value='701';h.$('chunk').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));
+  h.$('chunk').value='700';h.$('chunk').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));
+  await until(()=>h.$('saveState').textContent==='Saved automatically');for(let i=0;i<5;i++)await tick();
+  assert.deepEqual(writes.filter(key=>key==='chat:chat-a' || key==='settings:global'),[]);
+  h.$('chunk').value='900';h.$('chunk').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));
+  await until(()=>h.store.get('chat:chat-a').chunk===900);
+  assert.ok(writes.includes('chat:chat-a'));
+ }finally{await h.close();}
 });
 
 test('autosave hides the manual save button and exposes a working retry only after storage failure',async()=>{
@@ -5170,6 +5190,23 @@ test('Freesound sounds stay on the device, so a reload plays them without a new 
     assert.equal((await globalThis.__CHOIR_API__.playParagraph({text})).played,1);
     assert.equal(searches(),first,'no new Freesound search');
     assert.equal(h.state.bedFetches.length+h.state.previewFetches.length,downloads,'no new download');
+  }finally{await h.close();}
+});
+
+test('saved plans go to the backend\'s plan files, and a settings row moves there when first read',async()=>{
+  const h=await harness();try{
+    const planRows=()=>[...h.store.keys()].filter(key=>key.startsWith('plan:'));
+    // An older backend: the plan is a settings row, as before.
+    await h.plan();assert.equal(planRows().length,1);const legacy=structuredClone(h.store.get(planRows()[0]));
+    // A backend with plan files: the row is read, copied to a file and removed from settings.
+    h.state.planFiles=new Map();h.ctx.settings.remove=async key=>{h.store.delete(key);};
+    await h.reload();h.ctx.settings.remove??=async key=>{h.store.delete(key);};
+    const plans=h.requests.filter(request=>request.action==='plan').length;
+    await h.play();assert.equal(h.requests.filter(request=>request.action==='plan').length,plans,'the saved plan is reused');
+    await until(()=>h.state.planFiles.size===1 && planRows().length===0);
+    assert.equal([...h.state.planFiles.values()][0].content,legacy.content);
+    // A new plan is written straight to a file.
+    await h.plan();assert.equal(planRows().length,0);assert.equal(h.state.planFiles.size,1);
   }finally{await h.close();}
 });
 
