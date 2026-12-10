@@ -3375,7 +3375,9 @@ test('Stop interrupts the final recording-save wait while completed audio still 
     h.$('stop').click();assert.equal(h.$('status').textContent,'Stopped.');
     commits.restore();commits.release();await tick();await tick();
     assert.equal(h.$('status').textContent,'Stopped.');assert.equal(h.synthesis.length,4);
-    const saved=await recordingFor(h.message.content);assert.equal(saved.blobs.filter(Boolean).length,4);
+    // The commit finishes asynchronously; wait for it rather than a fixed number of ticks, which raced under load.
+    let saved=null;for(let i=0;i<250 && (saved=await recordingFor(h.message.content))?.blobs?.filter(Boolean).length!==4;i++)await tick();
+    assert.equal(h.$('status').textContent,'Stopped.');assert.equal(saved?.blobs.filter(Boolean).length,4);
   }finally{commits?.restore();commits?.release();await h.close();}
 });
 
