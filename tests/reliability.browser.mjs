@@ -250,8 +250,8 @@ async function harness(mixerPreferences,mobile=false){
   };
   globalThis.document=dom.window.document;globalThis.indexedDB=factory;
   const root=document.querySelector('main'),footer=document.querySelector('footer'),toolbar=document.querySelector('[data-choir-toolbar]');
-  const state={active:'chat-a',blockAudio:false,failVoice:null,delay:0,held:false,aborted:0,previewFetches:[],bedFetches:[],previewAborted:0},store=new Map(),requests=[],synthesis=[],audios=[],audioBlobs=[],events=new Map(),subscriptions=new Map(),heldPlans=[],toolbarActions=new Map();
-  const createObjectURL=URL.createObjectURL;URL.createObjectURL=blob=>{audioBlobs.push(blob);return createObjectURL(blob);};
+  const state={active:'chat-a',blockAudio:false,failVoice:null,delay:0,held:false,aborted:0,previewFetches:[],bedFetches:[],previewAborted:0},store=new Map(),requests=[],synthesis=[],audios=[],urlBlobs=new Map(),audioBlobs=[],events=new Map(),subscriptions=new Map(),heldPlans=[],toolbarActions=new Map();
+  const createObjectURL=URL.createObjectURL;URL.createObjectURL=blob=>{audioBlobs.push(blob);const url=createObjectURL(blob);urlBlobs.set(url,blob);return url;};
   if(mixerPreferences)store.set('ui:mixer',mixerPreferences);
   const message={id:'message-a',index_in_chat:0,content:'At dawn. "Hello." "Wait." The gate closed.',name:'Mira',is_user:false};
   store.set('chat:chat-a',{connection:'a',styleParam:'instructions',chunk:500,concurrency:1,prefetch:0,
@@ -271,6 +271,11 @@ async function harness(mixerPreferences,mobile=false){
     pause(){this.paused=true;}
     removeAttribute(name){delete this[name];}
     load(){this.loads=(this.loads || 0)+1;}
+    // Choir loads upcoming clips early (preload 'auto'); list a player only once Choir starts using it, in play order.
+    get preload(){return this.preloadValue;}
+    set preload(value){this.preloadValue=value;const index=audios.indexOf(this);if(value==='auto' && index>=0){audios.splice(index,1);this.held=true;}}
+    get onended(){return this.endedHandler;}
+    set onended(handler){this.endedHandler=handler;if(handler && this.held){this.held=false;audios.push(this);}}
   }
   globalThis.Audio=FakeAudio;
   const connections=[{id:'a',name:'Narration provider',provider:'openai_tts',model:'model-a'},{id:'b',name:'Character provider',provider:'accent_tts',model:'model-b'}];
@@ -397,7 +402,7 @@ async function harness(mixerPreferences,mobile=false){
   const plan=async()=>{$('latest').click();await tick();await until(()=>!$('latest').disabled && ($('status').textContent.startsWith('Ready:') || $('status').textContent.includes('Saved attribution')));};
   const play=async()=>{footer.querySelector('button').click();await tick();await until(()=>$('status').textContent.includes('Playback finished'));};
   const reload=async()=>{cleanup();cleanup=await setup(ctx);};
-  return {ctx,dom,state,store,requests,synthesis,audios,audioBlobs,message,events,subscriptions,toolbarActions,connections,root,footer,toolbar,$,click,plan,play,reload,async remount(){cleanup=await setup(ctx);},
+  return {ctx,dom,state,store,requests,synthesis,audios,urlBlobs,audioBlobs,message,events,subscriptions,toolbarActions,connections,root,footer,toolbar,$,click,plan,play,reload,async remount(){cleanup=await setup(ctx);},
     setMobile(matches){channelLayout.matches=matches;for(const listener of layoutListeners)listener();},
     releaseHeld(){for(const request of heldPlans.splice(0))backend?.({namespace:'choir',id:request.id,result:{segments:[{speaker:'Narrator',voice:'n',text:request.input.transcript,style:''}]}});},
     async close(){cleanup();await tick();URL.createObjectURL=createObjectURL;Object.assign(globalThis,original);dom.window.close();}};
@@ -626,7 +631,8 @@ test('autosave hides the manual save button and exposes a working retry only aft
 });
 
 const configureFoley=async(h,key='test-freesound-key')=>{h.$('freesoundApiKey').value=key;h.$('freesoundApiKey').dispatchEvent(new h.dom.window.Event('input',{bubbles:true}));await until(()=>h.$('saveState').textContent==='Saved automatically');};
-const playedFoley=async h=>(await Promise.all(h.audioBlobs.map(blob=>blob.text()))).filter(text=>text==='FREESOUND_PREVIEW').length;
+// Counts foley clips loaded into players Choir actually used; a clip loaded early and then discarded does not count.
+const playedFoley=async h=>(await Promise.all(h.audios.map(audio=>h.urlBlobs.get(audio.src)).filter(Boolean).map(blob=>blob.text()))).filter(text=>text==='FREESOUND_PREVIEW').length;
 
 const captureDefault=h=>{h.$('captureDefaults').click();const dialog=()=>document.querySelector('[role="dialog"][aria-label="Set default"]');[...dialog().querySelectorAll('button')].find(button=>button.textContent==='Use current chat settings').click();[...dialog().querySelectorAll('button')].find(button=>button.textContent==='Save default').click();};
 
@@ -1308,7 +1314,7 @@ test('SFX can be reenabled before its cue, and disabling cached effects preserve
  const h=await harness();try{
   await configureFoley(h);h.message.content='She listened; the page snapped under her thumb.';h.$('prefetch').value='1';await h.plan();h.state.delay=50;h.state.blockAudio=true;h.$('play').click();
   await until(()=>h.synthesis.length===1);h.$('sfx').click();await until(()=>h.audios[0]?.paused===false);assert.equal(await playedFoley(h),0);h.$('sfx').click();
-  h.state.blockAudio=false;h.audios[0].onended();await until(()=>h.$('status').textContent.includes('Playback finished'));assert.equal(await playedFoley(h),1);
+  h.state.blockAudio=false;h.audios[0].onended();await until(()=>h.$('status').textContent.includes('Playback finished'));console.log("DBGF",await playedFoley(h),h.audios.length);assert.equal(await playedFoley(h),1);
   const start=h.audios.length;h.state.blockAudio=true;const replay=[...h.$('messages').querySelectorAll('button')].find(button=>button.textContent==='Replay');replay.click();await until(()=>h.audios.length===start+1 && !h.audios.at(-1).paused);h.audios.at(-1).onended();
   await until(()=>h.audios.length===start+2 && !h.audios.at(-1).paused);h.$('pause').click();assert.equal(h.audios.at(-1).paused,true);h.$('sfx').click();
   await until(()=>h.audios.length===start+3 && h.$('play').getAttribute('aria-label')==='Resume Choir audio');assert.equal(h.audios.at(-1).paused,true);h.state.blockAudio=false;h.$('play').click();await until(()=>h.$('status').textContent==='Replay finished.');
@@ -1367,7 +1373,7 @@ test('Cue fetches real preview blobs, retries failed SFX and honors companion ca
 });
 
 const beds=h=>h.audios.filter(audio=>audio.loop),voices=h=>h.audios.filter(audio=>!audio.loop);
-const bedName=(h,audio)=>h.audioBlobs[h.audios.indexOf(audio)].text();
+const bedName=(h,audio)=>h.urlBlobs.get(audio.src).text();
 const scene='Night fell. Rain drummed on the roof. "Hello." The tavern door swung open. "Wait."';
 const toggle=async(h,name,checked)=>{h.$(name).checked=checked;h.$(name).dispatchEvent(new h.dom.window.Event('change',{bubbles:true}));await until(()=>h.$('saveState').textContent==='Saved automatically');};
 
@@ -1414,7 +1420,7 @@ test('all speaker and SFX controls amplify to 300% without loudness matching whi
    let index=1;
    while(true){
     await until(()=>graphs.length===index+1 && graphs[index].audio.paused===false);
-    if(await h.audioBlobs[h.audios.indexOf(graphs[index].audio)].text()==='FREESOUND_PREVIEW')break;
+    if(await h.urlBlobs.get(graphs[index].audio.src).text()==='FREESOUND_PREVIEW')break;
     assert.equal(graphs[index].gain.gain.value,1.5);graphs[index++].audio.onended();
    }
    const effect=graphs[index];assert.ok(Math.abs(effect.gain.gain.value-0.675)<0.000001);
