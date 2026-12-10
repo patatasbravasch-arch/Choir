@@ -5419,7 +5419,7 @@ export async function setup(ctx) {
       const visible=available && (!control.messageId || control.messageId===activePlayback.messageId);control.root.hidden=!visible;control.slider.disabled=!visible || duration<=0;
       control.slider.max=String(duration);control.slider.value=String(Math.min(seconds,duration));setText(control.time,`${clock(seconds)} / ${clock(duration)}`);
       control.slider.style.setProperty('--choir-level',`${duration?Math.min(seconds/duration,1)*100:0}%`);
-      const part=(activePlayback?.chunk ?? 0)+1;control.slider.title=`${currentSpeaker || 'Current block'}${part>1?` · part ${part}`:''}`;control.slider.setAttribute('aria-valuetext',`${clock(seconds)} of ${clock(duration)}${part>1?`, part ${part}`:''}`);
+      const part=(activePlayback?.chunk ?? 0)+1;const title=`${currentSpeaker || 'Current block'}${part>1?` · part ${part}`:''}`,spoken=`${clock(seconds)} of ${clock(duration)}${part>1?`, part ${part}`:''}`;if(control.slider.title!==title)control.slider.title=title;if(control.slider.getAttribute('aria-valuetext')!==spoken)control.slider.setAttribute('aria-valuetext',spoken);
     }
   }
   $('showMixer').onclick=()=>{const close=Boolean(config?.enableMixer) && !mixerState.collapsed;config.enableMixer=true;if($('enableMixer'))$('enableMixer').checked=true;mixerState.enabled=true;mixerState.collapsed=close;positionMixer();persistMixer();scheduleSettingsSave();};
@@ -7661,12 +7661,15 @@ export async function setup(ctx) {
       return turns.map((turn,t)=>({text:turn.text,item:i,offset:(offset+=turn.text.length+1)-turn.text.length-1,group:turns.length>1?`${i}:${t}`:item.passageIndex ?? `${i}`}));
     });
     const own=pieces.filter(piece=>piece.item===index),text=items[index].text;
-    let element=null,mapped=null,shown='',request;
+    let element=null,mapped=null,shown='',request,timer;
     const observer=new MutationObserver(()=>{mapped=null;});
+    // Every frame while words are being spoken and shown; a few times a second once paused, or
+    // with read-along and following off, so turning them on or seeking still shows promptly.
+    const schedule=active=>{request=active?globalThis.requestAnimationFrame(tick):null;timer=active?null:setTimeout(tick,250);};
     const tick=()=>{
-      request=globalThis.requestAnimationFrame(tick);
-      if(followPaused)placeFollowResume();
       const mode=config?.readAlong,draw=mode==='passage' || mode==='word',word=mode==='word';
+      schedule(!(audio.paused && audio.currentTime>0) && (draw || Boolean(config?.followNarration)));
+      if(followPaused)placeFollowResume();
       if(!draw && !config?.followNarration){if(shown)highlights.delete('choir-speaking');shown='';return;}
       // Streaming and virtualized remounts replace the rendered text, so map again after any change.
       if(!element?.isConnected){mapped=null;observer.disconnect();element=ctx.dom.findMessageElement(messageId);if(element)observer.observe(element,{childList:true,subtree:true,characterData:true});}
@@ -7707,7 +7710,7 @@ export async function setup(ctx) {
       followGroup=current.group;
     };
     readAlongStop?.();
-    readAlongStop=()=>{globalThis.cancelAnimationFrame(request);observer.disconnect();};
+    readAlongStop=()=>{if(request!=null)globalThis.cancelAnimationFrame(request);clearTimeout(timer);observer.disconnect();};
     request=globalThis.requestAnimationFrame(tick);
     return readAlongStop;
   }
@@ -7834,6 +7837,9 @@ export async function setup(ctx) {
     // A playback's first clip has no such save, so it still marks its start at once.
     let lastSaved=positionMark===positionMarkOf(activePlayback)?Date.now():0;
     audio.ontimeupdate=()=>{updateSeekControls();if(activePlayback && Date.now()-lastSaved>POSITION_SAVE_MS){lastSaved=Date.now();savePosition(audio.currentTime);}};
+    // timeupdate fires about four times a second; a shown seek bar also follows every frame while playing.
+    let seekFrame=null;const followSeek=()=>{seekFrame=null;if(disposed || currentAudio!==audio || audio.paused || audio.ended || ![...seekControls].some(control=>!control.root.hidden && control.root.isConnected))return;updateSeekControls();seekFrame=globalThis.requestAnimationFrame?.(followSeek) ?? null;};
+    audio.addEventListener?.('playing',()=>{if(seekFrame==null && globalThis.requestAnimationFrame)seekFrame=globalThis.requestAnimationFrame(followSeek);});
     audio.ondurationchange=updateSeekControls;
       if(signal.aborted)throw abortError();
       await new Promise((resolve,reject)=>{
