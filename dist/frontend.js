@@ -4473,10 +4473,15 @@ export async function setup(ctx) {
   function openRecordingDatabase(){
     if(!audioDatabase){
       const opening=new Promise((resolve,reject)=>{
-        const request=indexedDB.open('choir-recordings',2);
+        const request=indexedDB.open('choir-recordings',3);
         let settled=false;
         const fail=error=>{if(settled)return;settled=true;reject(error);};
-        request.onupgradeneeded=()=>{for(const name of ['recordings','recording-state'])if(!request.result.objectStoreNames.contains(name))request.result.createObjectStore(name);};
+        request.onupgradeneeded=()=>{
+          for(const name of ['recordings','recording-state'])if(!request.result.objectStoreNames.contains(name))request.result.createObjectStore(name);
+          // Only timed recordings carry a numeric expiresAt, so cleanup can find expired keys without reading any audio.
+          const recordings=request.transaction.objectStore('recordings');
+          if(!recordings.indexNames.contains('expiresAt'))recordings.createIndex('expiresAt','expiresAt');
+        };
         request.onsuccess=()=>{if(settled){try{request.result.close();}catch{}return;}settled=true;resolve(request.result);};
         request.onerror=()=>fail(request.error || new Error('Device audio storage could not be opened.'));
         request.onblocked=()=>fail(new Error('Close other Lumiverse tabs to enable recording storage.'));
@@ -4497,14 +4502,31 @@ export async function setup(ctx) {
   // guaranteed to be populated. The event target always carries the request's
   // error, so use it first and never reject with null.
   const recordingFailure=(event,fallback)=>event?.target?.error || event?.target?.transaction?.error || event?.currentTarget?.error || fallback;
-  function runRecordingTransaction(db,operation,key,value){
+  // Keys are JSON [namespace,chat,message], so one chat's recordings share a string prefix.
+  const keyPrefixRange=parts=>{const prefix=`${JSON.stringify(parts).slice(0,-1)},`;return IDBKeyRange.bound(prefix,`${prefix}\uffff`);};
+  // Reads only the expiry index in a read-only transaction: no audio is loaded and writers are not blocked.
+  function expiredRecordingKeys(db){
     return new Promise((resolve,reject)=>{
-      const transaction=db.transaction(['recordings','recording-state'],'readwrite');
+      const transaction=db.transaction('recordings','readonly'),keys=[],namespace=keyPrefixRange([audioNamespace]);
+      const request=transaction.objectStore('recordings').index('expiresAt').openKeyCursor(IDBKeyRange.upperBound(Date.now()));
+      request.onsuccess=()=>{const cursor=request.result;if(!cursor)return;if(namespace.includes(cursor.primaryKey))keys.push(cursor.primaryKey);cursor.continue();};
+      transaction.oncomplete=()=>resolve(keys);
+      transaction.onerror=event=>reject(recordingFailure(event,new Error('Recording storage cleanup failed.')));
+      transaction.onabort=event=>reject(recordingFailure(event,new Error('Recording storage cleanup failed.')));
+    });
+  }
+  // A lookup that finds nothing to repair resolves with this in read-only mode; the caller retries it read-write.
+  const NEEDS_WRITE=Symbol('needs write');
+  function runRecordingTransaction(db,operation,key,value,mode='readwrite'){
+    return new Promise((resolve,reject)=>{
+      const transaction=db.transaction(['recordings','recording-state'],mode);
       const store=transaction.objectStore('recordings'),state=transaction.objectStore('recording-state');
       let result,failure;const sessionChanges=new Map(),invalidatedKeys=new Set();
       const stateKey=(kind,recordKey)=>JSON.stringify([kind,...JSON.parse(recordKey).slice(0,kind==='generation'?3:2)]);
       const guard=callback=>(...args)=>{try{callback(...args);}catch(error){failure=error;transaction.abort();}};
+      let needsWrite=false;
       const remove=recordKey=>{
+        if(mode==='readonly'){needsWrite=true;return;}
         invalidatedKeys.add(recordKey);
         store.delete(recordKey);sessionChanges.set(recordKey,null);
         const marker=stateKey('generation',recordKey),request=state.get(marker);
@@ -4563,7 +4585,14 @@ export async function setup(ctx) {
           if(audioExpired(record)){remove(recordKey);return;}
           inspect(recordKey,(existing,stamp)=>put(recordKey,record,existing,stamp,{retention:value.retention},true));
         };
-        const cursorRequest=store.openCursor();
+        if(operation==='prune'){
+          // value lists the keys the expiry index found; each is checked again here in case its policy changed.
+          let remaining=value.length;
+          const finish=guard(()=>{for(const [sessionKey,record] of sessionAudio){const identity=JSON.parse(sessionKey);if(identity[0]===audioNamespace && audioExpired(record))sessionChanges.set(sessionKey,null);}});
+          if(!remaining)finish();
+          for(const recordKey of value){const request=store.get(recordKey);request.onsuccess=guard(()=>{if(audioExpired(request.result))remove(recordKey);if(!--remaining)finish();});}
+        }else{
+        const cursorRequest=store.openCursor(keyPrefixRange([audioNamespace,targetChat]));
         cursorRequest.onsuccess=guard(()=>{
           const cursor=cursorRequest.result;
           if(cursor){
@@ -4581,11 +4610,11 @@ export async function setup(ctx) {
             if(operation==='listChat' && identity[1]===targetChat && !seen.has(sessionKey) && !audioExpired(record) && record.playedAudio?.blob?.size)result.push(identity[2]);
             else if(operation==='deleteChat' && identity[1]===targetChat)sessionChanges.set(sessionKey,null);
             else if(operation==='policy' && identity[1]===targetChat && !seen.has(sessionKey))policyRecord(sessionKey,record);
-            else if(operation==='prune' && audioExpired(record))sessionChanges.set(sessionKey,null);
           }
         });
+        }
       }
-      transaction.oncomplete=()=>{for(const [sessionKey,record] of sessionChanges)if(record)sessionAudio.set(sessionKey,record);else sessionAudio.delete(sessionKey);if(operation!=='delete')for(const key of invalidatedKeys)invalidateRecordingAudio(key);if(failure)reject(failure);else resolve(result);};
+      transaction.oncomplete=()=>{if(needsWrite){resolve(NEEDS_WRITE);return;}for(const [sessionKey,record] of sessionChanges)if(record)sessionAudio.set(sessionKey,record);else sessionAudio.delete(sessionKey);if(operation!=='delete')for(const key of invalidatedKeys)invalidateRecordingAudio(key);if(failure)reject(failure);else resolve(result);};
       transaction.onerror=event=>reject(failure || recordingFailure(event,new Error('Recording storage failed.')));
       transaction.onabort=event=>reject(failure || recordingFailure(event,new Error('Recording storage failed.')));
     });
@@ -4596,23 +4625,21 @@ export async function setup(ctx) {
   }
   // Only the selected retention policy may end a recording's life. Indefinite
   // audio (expiresAt === null) and unexpired timed audio are never removed here.
-  function purgeExpiredRecordings(db,keepKey){
+  async function purgeExpiredRecordings(db,keepKey){
+    const expired=(await expiredRecordingKeys(db)).filter(recordKey=>recordKey!==keepKey && !recordingInUse(recordKey));
+    if(!expired.length)return 0;
     return new Promise((resolve,reject)=>{
       const transaction=db.transaction(['recordings','recording-state'],'readwrite');
       const store=transaction.objectStore('recordings'),state=transaction.objectStore('recording-state'),removedKeys=[];
       let removed=0;
-      const request=store.openCursor();
-      request.onsuccess=()=>{
-        const cursor=request.result;
-        if(cursor){
-          let identity;try{identity=JSON.parse(cursor.key);}catch{}
-          if(identity?.[0]===audioNamespace && cursor.key!==keepKey && !recordingInUse(cursor.key) && audioExpired(cursor.value)){
-            store.delete(cursor.key);removedKeys.push(cursor.key);removed++;
-            const marker=JSON.stringify(['generation',...identity]),generation=state.get(marker);generation.onsuccess=()=>state.put((generation.result || 0)+1,marker);
-          }
-          cursor.continue();
-        }
-      };
+      for(const recordKey of expired){
+        const request=store.get(recordKey);
+        request.onsuccess=()=>{
+          if(!audioExpired(request.result))return;
+          store.delete(recordKey);removedKeys.push(recordKey);removed++;
+          const marker=JSON.stringify(['generation',...JSON.parse(recordKey)]),generation=state.get(marker);generation.onsuccess=()=>state.put((generation.result || 0)+1,marker);
+        };
+      }
       transaction.oncomplete=()=>{for(const key of removedKeys){sessionAudio.delete(key);invalidateRecordingAudio(key);}resolve(removed);};
       transaction.onerror=event=>reject(recordingFailure(event,new Error('Recording storage cleanup failed.')));
       transaction.onabort=event=>reject(recordingFailure(event,new Error('Recording storage cleanup failed.')));
@@ -4655,7 +4682,21 @@ export async function setup(ctx) {
       if(operation==='put' && !audioExpired(value)){sessionAudio.set(key,value);if(value.retention==='session')return value;}
       throw error;
     }
-    try{return await runRecordingTransaction(db,operation,key,value);}
+    const run=async()=>{
+      if(operation==='prune'){
+        const expired=await expiredRecordingKeys(db);
+        // Nothing expired on the device or in this session: no write lock is taken.
+        if(!expired.length && ![...sessionAudio].some(([sessionKey,record])=>JSON.parse(sessionKey)[0]===audioNamespace && audioExpired(record)))return;
+        return runRecordingTransaction(db,operation,key,expired);
+      }
+      if(['get','begin','listChat'].includes(operation)){
+        // Lookups read without a write lock; only one that must remove stale audio retries read-write.
+        const result=await runRecordingTransaction(db,operation,key,value,'readonly');
+        if(result!==NEEDS_WRITE)return result;
+      }
+      return runRecordingTransaction(db,operation,key,value);
+    };
+    try{return await run();}
     catch(error){
       error ||= new Error('Recording storage failed.');
       if(error?.name==='InvalidStateError' || error?.name==='TransactionInactiveError'){
@@ -4663,7 +4704,7 @@ export async function setup(ctx) {
         // disabling saved audio for the rest of the session.
         audioDatabaseHandle=null;audioDatabase=null;
         db=await openRecordingDatabase();
-        return runRecordingTransaction(db,operation,key,value);
+        return run();
       }
       if(operation==='put' && error?.name==='QuotaExceededError'){
         let removed=0;
@@ -4906,7 +4947,7 @@ export async function setup(ctx) {
   $('drawerAutoPlan').onchange=()=>run(toggleAutoPlan);
   $('drawerDownload').onclick=()=>{const latest=latestReply();if(latest)run(()=>downloadSpeech(latest.id));};
   $('downloadAll').onclick=()=>run(downloadAllSpeech);
-  mixerPlay.onclick=()=>{if(voiceGapHold){voiceGapHold.paused?voiceGapHold.resume():voiceGapHold.pause();pauseBeds(voiceGapHold.paused);updateTransport();return;}if(currentAudio){if(currentAudio.paused){currentAudio.play().then(updateTransport).catch(e=>status(e.message,true));pauseBeds(false);}else{currentAudio.pause();pauseBeds(true);updateTransport();}}else if(!busy && !controller){mixerPlay.disabled=true;status('Loading playback…');run(async()=>{const latest=latestReply();if(!latest)throw new Error('No assistant reply in the active chat.');if(plan && planSource?.chatId===chatId && planSource.messageId===latest.id && sameSpeech(planSource.content,ctx.messages.getContent(latest.id)))await play({resume:true});else await playMessage(latest.id);});}};
+  mixerPlay.onclick=()=>{if(voiceGapHold){voiceGapHold.paused?voiceGapHold.resume():voiceGapHold.pause();pauseBeds(voiceGapHold.paused);updateTransport();return;}if(currentAudio){if(currentAudio.paused){currentAudio.play().then(updateTransport).catch(e=>status(e.message,true));pauseBeds(false);}else{currentAudio.pause();if(activePlayback)savePosition(currentAudio.currentTime || 0);pauseBeds(true);updateTransport();}}else if(!busy && !controller){mixerPlay.disabled=true;status('Loading playback…');run(async()=>{const latest=latestReply();if(!latest)throw new Error('No assistant reply in the active chat.');if(plan && planSource?.chatId===chatId && planSource.messageId===latest.id && sameSpeech(planSource.content,ctx.messages.getContent(latest.id)))await play({resume:true});else await playMessage(latest.id);});}};
   const mixerPlanLatest=document.createElement('button');mixerPlanLatest.type='button';mixerPlanLatest.dataset.choirAction='plan-latest';mixerPlanLatest.innerHTML=ICON_PLAN;mixerPlanLatest.title='Plan latest reply without starting audio';mixerPlanLatest.setAttribute('aria-label','Plan latest reply');mixerPlanLatest.onclick=()=>run(planLatest);
   const mixerNext=document.createElement('button');mixerNext.type='button';mixerNext.innerHTML=ICON_NEXT;mixerNext.title='Next spoken block';mixerNext.setAttribute('aria-label','Next spoken block');mixerNext.disabled=true;mixerNext.onclick=()=>advancePlayback?.();
   const mixerPrevious=document.createElement('button');mixerPrevious.type='button';mixerPrevious.innerHTML=ICON_PREVIOUS;mixerPrevious.title='Previous spoken block';mixerPrevious.setAttribute('aria-label','Previous spoken block');mixerPrevious.disabled=true;mixerPrevious.onclick=()=>advancePlayback?.(-1);
@@ -5937,7 +5978,7 @@ export async function setup(ctx) {
   const persistChange=event=>{if(event.target.hasAttribute('data-choir-persist'))autoSaveEvent(event);};root.addEventListener('change',persistChange);
   const docRoot=root?.ownerDocument || (typeof document!=='undefined'?document:null);
   const viewRoot=docRoot?.defaultView || (typeof window!=='undefined'?window:null);
-  const saveOnLeave=()=>{void flushSettings().catch(()=>{});void persistMixer(false);};
+  const saveOnLeave=()=>{void flushSettings().catch(()=>{});void persistMixer(false);if(activePlayback && currentAudio)savePosition(currentAudio.currentTime || 0);};
   viewRoot?.addEventListener('pagehide',saveOnLeave);
   // A page going away never reads its replies: its requests stop now, so no planner or voice
   // keeps running (and being paid for) for nobody. A page kept for Back keeps them.

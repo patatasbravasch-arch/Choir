@@ -1,8 +1,10 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {JSDOM} from 'jsdom';
-import {IDBFactory} from 'fake-indexeddb';
+import {IDBFactory,IDBKeyRange as FakeIDBKeyRange} from 'fake-indexeddb';
 import {setup} from '../dist/frontend.js';
+// Browsers expose IDBKeyRange globally; fake-indexeddb only exports it.
+globalThis.IDBKeyRange??=FakeIDBKeyRange;
 
 const tick=()=>new Promise(resolve=>setTimeout(resolve,5));
 const until=async predicate=>{for(let i=0;i<300;i++){if(predicate())return;await tick();}throw Error('Setup connections did not reach the expected state');};
