@@ -1098,3 +1098,40 @@ test('a planner stopped by its provider names the stop reason instead of only th
   h.send('plan',{transcript:'Hello.',config});
   assert.match((await h.result()).message.error,/Planner failed twice: The planner stopped early \(SAFETY\)\. Planner returned no complete JSON speech plan/);
 });
+
+const outage=()=>Object.assign(Error('Custom (OpenAI-compatible) generate failed (503): The requested provider is currently unavailable.'));
+const quickRetries=(fn,ms)=>{if(ms<10000)fn();};
+test('sound choices retry a 503 with backoff and succeed once the provider recovers',async()=>{
+  let calls=0;const waits=[];const h=await harness(async()=>{calls++;if(calls<3)throw outage();return {content:JSON.stringify({cues:[],ambience:[]})};},null,'custom',(fn,ms)=>{if(ms<10000){waits.push(ms);fn();}});
+  h.send('sfx',{segments:[{speaker:'Narrator',text:'The door slammed shut.'}],connectionId:'llm-a'});
+  const message=(await h.result()).message;assert.equal(message.error,undefined);assert.equal(calls,3);
+  assert.equal(waits.length,2);assert.ok(waits[0]>=850 && waits[0]<=1150);assert.ok(waits[1]>=1700 && waits[1]<=2300);
+  assert.ok(h.sent.some(item=>/unavailable \(503\); retrying in \d s \(1\/3\)/.test(item.message.progress?.stage || '')));
+});
+test('a lasting 503 gives a clear sound-effect error after four tries and suggests a backup connection',async()=>{
+  let calls=0;const h=await harness(async()=>{calls++;throw outage();},null,'custom',quickRetries,null,null,{name:'My proxy'});
+  h.send('sfx',{segments:[{text:'The door slammed.'}],connectionId:'llm-a'});
+  const error=(await h.result()).message.error;assert.equal(calls,4);
+  assert.match(error,/^Sound-effect LLM My proxy \(custom · gemini-flash-text\) is unavailable \(503\): .*currently unavailable \(tried 4 times over about 7 s\)\. Set a backup LLM connection/);
+});
+test('sound choices switch to the backup connection when the main one stays unavailable',async()=>{
+  const used=[];let handler;const sent=[];let wake;
+  const connections={'llm-a':{id:'llm-a',name:'Main',model:'m1',provider:'custom'},'llm-b':{id:'llm-b',name:'Backup',model:'m2',provider:'openai'}};
+  vm.runInNewContext(bundle,{spindle:{onFrontendMessage:h=>handler=h,sendToFrontend:message=>{sent.push(message);if(message.result || message.error)wake?.();},
+    generate:{raw:async input=>{used.push(input.connection_id);if(input.connection_id==='llm-a')throw outage();return {content:JSON.stringify({cues:[],ambience:[]})};}},
+    connections:{get:async id=>connections[id],list:async()=>Object.values(connections)}},
+    console,Map,Set,AbortController,TextEncoder,setTimeout:(fn,ms)=>{if(ms<10000)fn();return 0;},clearTimeout,URL,crypto:globalThis.crypto,atob,Uint8Array,DataView});
+  handler({namespace:'choir',action:'sfx',input:{segments:[{text:'The door slammed.'}],connectionId:'llm-a',fallbackConnectionId:'llm-b'},id:'r'},'user-a','s');
+  const message=await new Promise(resolve=>wake=()=>resolve(sent.at(-1)));
+  assert.equal(message.error,undefined);assert.deepEqual(used,['llm-a','llm-a','llm-a','llm-a','llm-b']);assert.match(message.result.warning,/Used backup LLM Backup .*Main .*503/);
+});
+test('non-transient provider errors and partial planner streams are not retried',async()=>{
+  let calls=0;const h=await harness(async()=>{calls++;throw Error('Custom (OpenAI-compatible) generate failed (401): Invalid API key');},null,null,quickRetries);
+  h.send('sfx',{segments:[{text:'The door slammed.'}]});assert.match((await h.result()).message.error,/401/);assert.equal(calls,1);
+  let streams=0;const s=await harness(null,null,null,quickRetries,async function*(){streams++;yield {type:'token',token:'{"seg'};throw outage();});
+  s.send('plan',{transcript:'Hello.',config});assert.match((await s.result()).message.error,/503/);assert.equal(streams,1);
+});
+test('planner retries a stream that fails before its first token',async()=>{
+  let streams=0;const s=await harness(null,null,null,quickRetries,async function*(){streams++;if(streams<2)throw Object.assign(Error('rate limited'),{status:429});yield {type:'done',content:JSON.stringify({segments:[{speaker:'Narrator',unit_ids:[0]}]})};});
+  s.send('plan',{transcript:'Hello.',config});const message=(await s.result()).message;assert.equal(message.error,undefined);assert.equal(streams,2);
+});
