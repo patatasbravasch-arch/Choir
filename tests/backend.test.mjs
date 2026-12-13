@@ -455,11 +455,10 @@ test('cancellation aborts planner and suppresses stale replies',async()=>{
 });
 
 
-test('credential, rate-limit, unknown-model and reasoning-only planner failures stop after one request',async()=>{
+test('credential, unknown-model and reasoning-only planner failures stop after one request',async()=>{
   const transcript=`${'The hall was quiet. '.repeat(70)}"Hello." ${'The road was dark. '.repeat(70)}"Bye."`;
   for(const [fail,expected] of [
     [()=>{throw Error('Custom (OpenAI-compatible) generate failed (401): Incorrect API key provided');},/Planner failed: .*401.*Incorrect API key/],
-    [()=>{throw Error('Custom (OpenAI-compatible) generate failed (429): Rate limit reached for requests');},/Planner failed: .*429.*Rate limit/],
     [()=>{throw Error("Custom (OpenAI-compatible) generate failed (404): The model 'x' does not exist.");},/Planner failed: .*does not exist/],
     [()=>({content:'',reasoning:'Thinking about speakers…',finish_reason:'length'}),/Planner failed: .*spent its output on reasoning.*Turn off thinking/]
   ]){
@@ -1500,11 +1499,11 @@ test('a failed parallel planner part stops its siblings, so a request that ended
   const h=await harness(async input=>{
     calls++;signals.push(input.signal);
     if(calls===1)return {content:''};
-    if(calls===2)throw Object.assign(new Error('HTTP 429 Too Many Requests'),{status:429});
+    if(calls===2)throw Object.assign(new Error('HTTP 401 Unauthorized'),{status:401});
     return new Promise(()=>{});
   });
   h.send('plan',{transcript,config:castConfig});
-  assert.match((await h.result()).message.error,/429/);
+  assert.match((await h.result()).message.error,/401/);
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(calls,3);assert.ok(signals.length===3 && signals.every(signal=>signal?.aborted),'every outstanding generation is aborted');
 });
@@ -1770,14 +1769,14 @@ test('audit: Jev gives one unnamed speaker a free voice without a paid gender qu
   assert.ok(result.result.segments.some(segment=>segment.text==='"Move along."' && segment.voice));
 });
 
-test('audit: a provider outage fails the planner once instead of resending the reply in chunks',async()=>{
+test('audit: a provider outage is retried, then fails the planner instead of resending the reply in chunks',async()=>{
   for(const message of ['(503) overloaded','HTTP 502 Bad Gateway','fetch failed','(500) internal error']){
     let calls=0;
-    const h=await harness(async()=>{calls++;throw new Error(message);});
+    const h=await harness(async()=>{calls++;throw new Error(message);},null,null,(fn,ms)=>{if(ms<10000)fn();});
     const transcript=Array.from({length:40},(_,i)=>`"Line number ${i}," Mira said, and the long paragraph went on describing the hall in detail.`).join('\n\n');
     h.send('plan',{transcript,config:{...config,fixed:[...config.fixed,{speaker:'Mira',voice:'Kore',style:''}]}});
     const result=(await h.result()).message;
-    assert.match(result.error || '',/Planner failed/,message);assert.equal(calls,1,message);
+    assert.match(result.error || '',/Planner LLM .* is unavailable.*tried 4 times/,message);assert.equal(calls,4,message);
   }
 });
 
@@ -2019,4 +2018,50 @@ test('saved plans are kept as one file each in user storage, and the ping says s
   const none=await harness(null,null,null,null,null,null,{},{});none.send('planGet',{key},'n');
   assert.match((await none.result()).message.error,/storage is unavailable/);
   none.send('ping',{},'np');assert.equal((await none.result()).message.result.planFiles,false);
+});
+
+const outage=()=>Object.assign(Error('Custom (OpenAI-compatible) generate failed (503): The requested provider is currently unavailable.'));
+const quickRetries=(fn,ms)=>{if(ms<10000)fn();};
+test('sound choices retry a 503 with backoff and succeed once the provider recovers',async()=>{
+  let calls=0;const waits=[];const h=await harness(async()=>{calls++;if(calls<3)throw outage();return {content:JSON.stringify({cues:[],ambience:[]})};},null,'custom',(fn,ms)=>{if(ms<10000){waits.push(ms);fn();}});
+  h.send('sfx',{segments:[{speaker:'Narrator',text:'The door slammed shut.'}],connectionId:'llm-a'});
+  const message=(await h.result()).message;assert.equal(message.error,undefined);assert.equal(calls,3);
+  assert.equal(waits.length,2);assert.ok(waits[0]>=850 && waits[0]<=1150);assert.ok(waits[1]>=1700 && waits[1]<=2300);
+  assert.ok(h.sent.some(item=>/unavailable \(503\); retrying in \d s \(1\/3\)/.test(item.message.progress?.stage || '')));
+});
+test('a lasting 503 gives a clear sound-effect error after four tries and suggests a backup connection',async()=>{
+  let calls=0;const h=await harness(async()=>{calls++;throw outage();},null,'custom',quickRetries,null,null,{name:'My proxy'});
+  h.send('sfx',{segments:[{text:'The door slammed.'}],connectionId:'llm-a'});
+  const error=(await h.result()).message.error;assert.equal(calls,4);
+  assert.match(error,/^Sound-effect LLM My proxy \(custom · gemini-flash-text\) is unavailable \(503\): .*currently unavailable \(tried 4 times over about 7 s\)\. Set a backup LLM connection/);
+});
+const backupHarness=generate=>{
+  const used=[];let handler;const sent=[];let wake;
+  const connections={'llm-a':{id:'llm-a',name:'Main',model:'m1',provider:'custom',is_default:true},'llm-b':{id:'llm-b',name:'Backup',model:'m2',provider:'openai'}};
+  vm.runInNewContext(bundle,{spindle:{onFrontendMessage:h=>handler=h,sendToFrontend:message=>{sent.push(message);if(message.result || message.error)wake?.();},
+    generate:{raw:async input=>{used.push(input.connection_id);if(input.connection_id==='llm-a')throw outage();return generate(input);}},
+    connections:{get:async id=>connections[id],list:async()=>Object.values(connections)}},
+    console,Map,Set,AbortController,TextEncoder,setTimeout:(fn,ms)=>{if(ms<10000)fn();return 0;},clearTimeout,URL,crypto:globalThis.crypto,atob,btoa,Uint8Array,DataView});
+  return {used,send:(action,input)=>{const done=new Promise(resolve=>wake=()=>resolve(sent.at(-1)));handler({namespace:'choir',action,input,id:'r'},'user-a','s');return done;}};
+};
+test('sound choices switch to the backup connection when the main one stays unavailable',async()=>{
+  const b=backupHarness(()=>({content:JSON.stringify({cues:[],ambience:[]})}));
+  const message=await b.send('sfx',{segments:[{text:'The door slammed.'}],connectionId:'llm-a',fallbackConnectionId:'llm-b'});
+  assert.equal(message.error,undefined);assert.deepEqual(b.used,['llm-a','llm-a','llm-a','llm-a','llm-b']);assert.match(message.result.backup,/Used backup LLM Backup .*Main .*503/);
+});
+test('the planner retries a 503, then switches to the backup connection',async()=>{
+  let calls=0;const h=await harness(async()=>{if(++calls<2)throw outage();return {content:'D0|Narrator|'};},null,'custom',quickRetries);
+  h.send('plan',{transcript:'"Hello."',config});const message=(await h.result()).message;assert.equal(message.error,undefined);assert.equal(calls,2);
+  const b=backupHarness(()=>({content:'D0|Narrator|'}));
+  const switched=await b.send('plan',{transcript:'"Hello."',config,connectionId:'llm-a',fallbackConnectionId:'llm-b'});
+  assert.equal(switched.error,undefined);assert.deepEqual(b.used,['llm-a','llm-a','llm-a','llm-a','llm-b']);assert.match(switched.result.backup,/Used backup LLM Backup/);
+});
+test('a lasting planner rate limit is retried four times, then named',async()=>{
+  let requests=0;const h=await harness(async()=>{requests++;throw Error('Custom (OpenAI-compatible) generate failed (429): Rate limit reached for requests');},null,null,quickRetries);
+  h.send('plan',{transcript:'"Hello."',config});
+  assert.match((await h.result()).message.error,/Planner LLM .* is unavailable \(429\): .*Rate limit.*tried 4 times/);assert.equal(requests,4);
+});
+test('non-transient provider errors are not retried',async()=>{
+  let calls=0;const h=await harness(async()=>{calls++;throw Error('Custom (OpenAI-compatible) generate failed (401): Invalid API key');},null,null,quickRetries);
+  h.send('sfx',{segments:[{text:'The door slammed.'}]});assert.match((await h.result()).message.error,/401/);assert.equal(calls,1);
 });
