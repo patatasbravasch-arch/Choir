@@ -2878,13 +2878,41 @@ async function planWithJev({ transcript, config, apiKey, endpoint, context = '',
   }
   // The LLM planner can name and cast a new speaker; without it the line keeps a separate NPC voice.
   if (config.allowLlmFallback === true && speakerChoices.some((choice,index)=>choice===UNLISTED_SPEAKER && !unisonSpeakers(transcript,dialogueUnits[index],config)?.length)) throw new Error('Jev found dialogue from someone who is not in the cast.');
-  const unresolved = speakerChoices.filter((choice,index)=>choice===UNLISTED_SPEAKER && !unisonSpeakers(transcript,dialogueUnits[index],config)?.length);
-  if(unresolved.length>1)throw new Error('Jev could not identify multiple dialogue speakers. Choose the Standard LLM planner or add their names and aliases to the cast; unnamed people cannot safely share one Unknown speaker voice.');
+  const unresolved = dialogueUnits.flatMap((u, i) => speakerChoices[i] === UNLISTED_SPEAKER && !unisonSpeakers(transcript, u, config)?.length ? [i] : []);
+  // Unnamed people must not share one voice, and one unnamed person must keep one voice across
+  // their lines. One Decision round groups the lines: each line after the first says which
+  // earlier unnamed line (if any) the same person spoke. Unclear answers start a new speaker.
+  const unknownLabel = new Map();
+  if (unresolved.length > 1) {
+    const group = unresolved.map((_, at) => at), root = at => group[at] === at ? at : (group[at] = root(group[at]));
+    const label = at => `Line ${at + 1}: "${dialogueUnits[unresolved[at]].text.replace(/^["“”«»「」『』]+|["“”«»「」『』]+$/gu, '').slice(0, 60)}"`;
+    const NEW_PERSON = 'Someone else';
+    const asked = unresolved.slice(0, 256).flatMap((_, at) => at ? [at] : []);
+    const questions = Object.fromEntries(asked.map(at => [`same_${at}`, { type: 'choice',
+      instructions: `The story does not name who says the line marked [[ ]]. Is it said by the same person as one of these earlier unnamed lines? Use speech tags, descriptions (e.g. "the guard") and turn-taking. Passage: "${passage(dialogueUnits[unresolved[at]])}"`,
+      criteria: { ...Object.fromEntries(unresolved.slice(Math.max(0, at - 12), at).map((_, k) => { const earlier = Math.max(0, at - 12) + k; return [label(earlier), `The same person who said line ${earlier + 1}`]; })), [NEW_PERSON]: 'A different person from all of those lines.' } }]));
+    let answers;
+    try {
+      answers = hasSpindleDecisions
+        ? (await evaluateDecisions({ userId: userId || undefined, connection_id: decisionConnection || config.decisionConnection || undefined, state, questions }, { signal })).answers
+        : await jevDecision({ apiKey: key, endpoint: ep, state, questions, signal });
+    }
+    catch (error) {
+      if (signal?.aborted) throw error;
+      throw new Error('Jev could not tell apart the unnamed people speaking in this reply. Try again, add their names and aliases to the cast, or choose the Standard LLM planner.', { cause: error });
+    }
+    for (const at of asked) {
+      const earlier = /^Line (\d+): /.exec(answers?.[`same_${at}`]?.choice || '')?.[1] - 1;
+      if (Number.isInteger(earlier) && earlier >= 0 && earlier < at) group[root(at)] = root(earlier);
+    }
+    const roots = [...new Set(unresolved.map((_, at) => root(at)))];
+    if (roots.length > 1) unresolved.forEach((index, at) => unknownLabel.set(index, `Unknown speaker ${roots.indexOf(root(at)) + 1}`));
+  }
   const dialogueSpeakerMap = new Map();
   const dialogueEmotionMap = new Map();
   for (let i = 0; i < dialogueUnits.length; i++) {
     const u = dialogueUnits[i];
-    dialogueSpeakerMap.set(u.id, speakerChoices[i] === NOT_SPOKEN ? narrator?.speaker || 'Narrator' : speakerChoices[i] === UNLISTED_SPEAKER ? 'Unknown speaker' : speakerChoices[i]);
+    dialogueSpeakerMap.set(u.id, speakerChoices[i] === NOT_SPOKEN ? narrator?.speaker || 'Narrator' : speakerChoices[i] === UNLISTED_SPEAKER ? unknownLabel.get(i) || 'Unknown speaker' : speakerChoices[i]);
   }
 
   // Unlike community casting, catalogue casting previously never checked an
@@ -2895,10 +2923,11 @@ async function planWithJev({ transcript, config, apiKey, endpoint, context = '',
   // Quotes Jev answered as Nobody are citations read by the narrator, never re-read as unison.
   const collectiveOf = u => normalizeName(dialogueSpeakerMap.get(u.id)) === normalizeName(narrator?.speaker || 'Narrator') ? null : unisonSpeakers(transcript, u, config);
   for(const u of dialogueUnits)for(const name of collectiveOf(u) || [dialogueSpeakerMap.get(u.id)]){
-    // "Unknown speaker" is Choir's placeholder for the one unnamed voice allowed above. No
-    // story or profile describes it, so asking its gender can only answer "unknown" and
-    // fail the plan after the speaker Decisions were paid; it takes a free voice instead.
-    if(name==='Unknown speaker' && !allCast.some(actor=>normalizeName(actor.speaker)===normalizeName(name)))continue;
+    // "Unknown speaker" (or "Unknown speaker 2" when several unnamed people talk) is Choir's
+    // placeholder for an unnamed voice. No story or profile describes it, so asking its gender
+    // can only answer "unknown" and fail the plan after the speaker Decisions were paid; it
+    // takes a free voice instead.
+    if(/^Unknown speaker(?: \d+)?$/.test(name) && !allCast.some(actor=>normalizeName(actor.speaker)===normalizeName(name)))continue;
     const original=allCast.find(actor=>[actor.speaker,...(actor.aliases || [])].some(alias=>normalizeName(alias)===normalizeName(name)));
     const npc=!config.fixed.includes(original),actor=npc?npcCastActor(original || {speaker:name,voice:'',gender:'auto'},config):original;
     // Quotes nobody says aloud are read by the narrator, who has no story gender: ordinary narration voice choice.
