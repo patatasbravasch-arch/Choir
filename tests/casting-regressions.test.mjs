@@ -57,10 +57,37 @@ test('an unavailable gender match cannot silently use a catalogue voice of the o
   assert.match((await h.result()).error,/No female voice is available for Mira/);
 });
 
-test('multiple unidentified Jev speakers cannot collapse into one saved Unknown speaker',async()=>{
-  const h=harness(async input=>({answers:Object.hasOwn(input.questions,'speaker_0')?{speaker_0:{choice:'Someone not listed'},speaker_1:{choice:'Someone not listed'}}:{}}));
+test('multiple unidentified Jev speakers get separate Unknown speaker voices instead of failing',async()=>{
+  const h=harness(async input=>({answers:Object.hasOwn(input.questions,'speaker_0')?{speaker_0:{choice:'Someone not listed'},speaker_1:{choice:'Someone not listed'}}:Object.hasOwn(input.questions,'same_1')?{same_1:{choice:'Someone else'}}:{}}));
   h.send({transcript:'The waitress said, "Tea?" The old man answered, "Coffee."',config:config()});
-  const result=await h.result();assert.equal(result.result,undefined);assert.match(result.error,/multiple dialogue speakers.*Standard LLM/);
+  const result=await h.result();assert.equal(result.error,undefined);
+  const lines=result.result.segments.filter(s=>s.speaker!=='Narrator');
+  assert.deepEqual(Array.from(lines,s=>s.speaker),['Unknown speaker 1','Unknown speaker 2']);
+  assert.notEqual(lines[0].voice,lines[1].voice);
+  const grouping=h.requests.find(r=>Object.hasOwn(r.questions,'same_1'));
+  assert.ok(grouping);assert.deepEqual(Object.keys(grouping.questions.same_1.criteria),['Line 1: "Tea?"','Someone else']);
+});
+
+test('one unnamed person speaking several lines keeps one Unknown speaker voice',async()=>{
+  const h=harness(async input=>({answers:Object.hasOwn(input.questions,'speaker_0')?{speaker_0:{choice:'Someone not listed'},speaker_1:{choice:'Someone not listed'},speaker_2:{choice:'Someone not listed'}}:{same_1:{choice:'Line 1: "Halt."'},same_2:{choice:'Someone else'}}}));
+  h.send({transcript:'The guard said, "Halt." He added, "Papers." A child shouted, "Run!"',config:config()});
+  const result=await h.result();assert.equal(result.error,undefined);
+  const lines=result.result.segments.filter(s=>s.speaker!=='Narrator');
+  assert.deepEqual(Array.from(lines,s=>s.speaker),['Unknown speaker 1','Unknown speaker 1','Unknown speaker 2']);
+  assert.equal(lines[0].voice,lines[1].voice);assert.notEqual(lines[0].voice,lines[2].voice);
+});
+
+test('lines all grouped as one unnamed person keep the plain Unknown speaker name',async()=>{
+  const h=harness(async input=>({answers:Object.hasOwn(input.questions,'speaker_0')?{speaker_0:{choice:'Someone not listed'},speaker_1:{choice:'Someone not listed'}}:{same_1:{choice:'Line 1: "Halt."'}}}));
+  h.send({transcript:'The guard said, "Halt." He added, "Papers."',config:config()});
+  const result=await h.result();assert.equal(result.error,undefined);
+  assert.deepEqual(Array.from(result.result.segments.filter(s=>s.speaker!=='Narrator'),s=>s.speaker),['Unknown speaker','Unknown speaker']);
+});
+
+test('a failed grouping Decision explains how to recover',async()=>{
+  const h=harness(async input=>{if(Object.hasOwn(input.questions,'speaker_0'))return {answers:{speaker_0:{choice:'Someone not listed'},speaker_1:{choice:'Someone not listed'}}};throw Error('down');});
+  h.send({transcript:'The waitress said, "Tea?" The old man answered, "Coffee."',config:config()});
+  const result=await h.result();assert.equal(result.result,undefined);assert.match(result.error,/unnamed people.*Standard LLM planner/);
 });
 
 test('unidentified Jev speakers use the existing explicitly enabled LLM fallback',async()=>{
