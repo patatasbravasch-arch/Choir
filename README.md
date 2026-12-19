@@ -4,7 +4,7 @@
 
 # Choir
 
-[![Version](https://img.shields.io/badge/version-1.1.9--staging.64-blue.svg)](https://github.com/patatasbravasch-arch/Choir/tree/script)
+[![Version](https://img.shields.io/badge/version-1.1.9--staging.64-blue.svg)](https://github.com/patatasbravasch-arch/Choir/tree/main)
 [![Platform](https://img.shields.io/badge/platform-Lumiverse%20Spindle-purple.svg)](https://docs.lumiverse.chat/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
@@ -25,18 +25,12 @@ Choir works out who says each line of a reply, gives every speaker their own voi
 - **Skip what isn't story.** Trackers, status panels and reasoning are left out automatically; add your own tags, classes, IDs or text markers such as `[POV]`, or let **Find with LLM** suggest them from your latest replies and your preset.
 - **Downloads.** Save a played message as one WAV, or a whole chat as a ZIP.
 - **Companion bridge.** `window.__CHOIR_API__` lets reading interfaces such as Cue plan and play paragraphs.
-- **Fix a speaker in one click** (`script` branch). In the speech plan, each block's speaker is a dropdown of the cast; changing it re-voices only that block.
+- **Fix a speaker in one click.** In the speech plan, each block's speaker is a dropdown of the cast; changing it re-voices only that block.
 
 ## Install
 
 1. In Lumiverse, open **Extensions → Add → Install from source**.
-2. Enter `https://github.com/patatasbravasch-arch/Choir` and pick a branch:
-
-   | Branch | What it has |
-   |---|---|
-   | `script` | The newest changes, including the speaker dropdown. |
-   | `inject` | The newest changes without the speaker dropdown. |
-   | `main` | The last release, 1.1.8 (October 2026). |
+2. Enter `https://github.com/patatasbravasch-arch/Choir` and use the `main` branch, which has all the newest changes.
 
 3. Enable **Choir** and grant its permissions when asked.
 
