@@ -1,6 +1,6 @@
 {
   "name": "choir",
-  "version": "1.1.8",
+  "version": "1.1.9-staging.64",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,7 +8,25 @@
     "pretest": "node scripts/build.mjs",
     "test": "node --test tests/*.test.mjs tests/*.browser.mjs",
     "test:ui": "node --test tests/*.browser.mjs",
-    "test:chromium": "node scripts/build.mjs && node tests/chromium.smoke.mjs"
+    "test:download:chromium": "node scripts/build.mjs && node tests/audio-download.chromium.mjs",
+    "test:mix:chromium": "node scripts/build.mjs && node tests/played-audio.chromium.mjs",
+    "test:retention:chromium": "node scripts/build.mjs && node tests/retention.chromium.mjs",
+    "test:saved:chromium": "node scripts/build.mjs && node tests/saved-library.chromium.mjs",
+    "test:audit:chromium": "node scripts/build.mjs && node tests/audit-regressions.chromium.mjs",
+    "test:transport:chromium": "node scripts/build.mjs && node tests/download-transport.chromium.mjs",
+    "test:fixes:chromium": "node scripts/build.mjs && node tests/audit-v40.chromium.mjs",
+    "test:chromium": "node scripts/build.mjs && node tests/chromium.smoke.mjs",
+    "test:setup:chromium": "node scripts/build.mjs && node tests/onboarding.chromium.mjs",
+    "test:fluidity:chromium": "node scripts/build.mjs && node tests/fluidity.chromium.mjs",
+    "test:layout:chromium": "node scripts/build.mjs && node tests/interface-layout.chromium.mjs",
+    "test:cleanup:chromium": "node scripts/build.mjs && node tests/ui-cleanup.chromium.mjs",
+    "test:cast:chromium": "node scripts/build.mjs && node tests/cast-controls.chromium.mjs",
+    "test:voices:chromium": "node scripts/build.mjs && node tests/voice-fixes.chromium.mjs",
+    "test:emotions:chromium": "node scripts/build.mjs && node tests/fish-emotions.chromium.mjs",
+    "test:drawer:chromium": "node scripts/build.mjs && node tests/drawer-v42.chromium.mjs",
+    "test:messages:chromium": "node scripts/build.mjs && node tests/message-controls.chromium.mjs",
+    "test:inspector:chromium": "node scripts/build.mjs && node tests/tts-inspector.chromium.mjs",
+    "test:gemini:chromium": "node scripts/build.mjs && node tests/gemini-guidance.chromium.mjs"
   },
   "devDependencies": {"jsdom":"26.1.0","fake-indexeddb":"6.2.4"}
 }

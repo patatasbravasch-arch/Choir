@@ -1,17 +1,18 @@
 {
-  "version": "1.1.8",
+  "version": "1.1.9-staging.64",
   "name": "Choir",
   "identifier": "choir",
   "author": "Choir contributors",
   "github": "https://github.com/patatasbravasch-arch/Choir",
   "homepage": "https://github.com/patatasbravasch-arch/Choir",
-  "description": "Narrator, persona, main characters and persistent LLM-cast NPC voices, with Gemini speech metadata.",
+  "description": "Narrator, persona and character voices, spoken through Lumiverse TTS connections.",
   "permissions": [
     "generation",
     "cors_proxy",
     "ui_panels",
     "event_tracking",
-    "decisions"
+    "decisions",
+    "interceptor"
   ],
   "entry_backend": "dist/backend.js",
   "entry_frontend": "dist/frontend.js",
