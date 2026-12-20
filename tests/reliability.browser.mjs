@@ -2769,9 +2769,19 @@ test('Two-voice Gemini calls send grouped clips to the connection address when t
   assert.deepEqual([...new Set(input.turns.map(turn=>turn.voice))],['Charon','Puck']);
   assert.equal(input.turns.map(turn=>turn.text).join(' '),h.message.content);
   await h.play();assert.equal(direct().length,1,'replay reuses the two-voice clip');
+  // A connection picked in the option gives the address and model, whatever its provider type.
+  h.connections.push({id:'proxy',name:'My proxy',provider:'custom_tts',api_url:'https://my.proxy/gemini',model:'gemini-3.8-flash-lite-tts'});await h.reload();
+  assert.equal(h.$('geminiDirectConnectionField').hidden,false);
+  assert.ok([...h.$('geminiDirectConnection').options].some(option=>option.value==='proxy' && option.textContent.includes('https://my.proxy/gemini')));
+  h.$('geminiDirectConnection').value='proxy';h.$('geminiDirectConnection').dispatchEvent(new h.dom.window.Event('change',{bubbles:true}));
+  await until(()=>h.$('saveState').textContent==='Saved automatically' && (h.store.get('settings:global')?.geminiDirectConnection ?? h.store.get('chat:chat-a')?.geminiDirectConnection)==='proxy');
+  assert.match(h.$('geminiDirectAddress').textContent,/my\.proxy\/gemini/);assert.match(h.$('groupingStatus').textContent,/my\.proxy/);
+  await h.reload();assert.equal(h.$('geminiDirectConnection').value,'proxy');
+  h.message.content='The lamp flickered twice. "Did you see that?" The lamp went dark. "Stay close."';await h.plan();await h.play();
+  assert.equal(direct().length,2);assert.equal(direct()[1].input.apiUrl,'https://my.proxy/gemini');assert.equal(direct()[1].input.model,'gemini-3.8-flash-lite-tts');
   // Without a key the option explains itself and nothing is sent directly.
   await typeKey('');await h.reload();
-  assert.match(h.$('groupingStatus').textContent,/need a Gemini API key/);
+  assert.match(h.$('groupingStatus').textContent,/need an API key/);
   // A failed direct call reports the error instead of playing silence.
   await typeKey('test-key');h.state.geminiError='Gemini HTTP 403: denied';await h.reload();
   h.message.content='The door creaked. "Who is there?"';await h.plan();h.footer.querySelector('button').click();
